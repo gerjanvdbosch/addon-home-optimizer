@@ -55,7 +55,7 @@ class Container:
             state_manager=self.state_manager,
             path=self.models_path,
             identifiers=[
-                BoilerThermalIdentifier(),
+                BoilerThermalIdentifier(models_path=self.models_path),
                 HeatPumpCOPIdentifier(key="dhw"),
                 # Space heating runs the compressor at a far lower supply
                 # temperature than DHW, so it needs its own fit - one instance

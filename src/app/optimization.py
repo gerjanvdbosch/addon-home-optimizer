@@ -10,13 +10,14 @@ import numpy as np
 import pandas as pd
 
 from app.state import StateManager
-from domain.config import BoilerConfig, Config, Price, Tariff
+from domain.config import BoilerConfig, Config, HeatPumpStates, Price, Tariff
 from domain.jobs import OptimizeConfig
 from domain.models import BoilerThermalModel, FloorCircuitModel, HeatPumpCOPModel
 from domain.mpc import MPCConfig, MPCInput, MPCResult
 from domain.physics import (
     CP_WATER_J_PER_KG_K,
     RHO_WATER_KG_PER_L,
+    ground_temperature_c,
     indoor_dew_point_c,
     mains_water_temperature_c,
     zone_observations,
@@ -517,7 +518,7 @@ class Optimization:
         # on, so its starts and stops still come; without one (or past its
         # end) the hot water alone, as the zone must not take that plan down
         # with it. Published as the status either way (see publish_status).
-        status, plan_time, reason = "ok", now, None
+        status, plan_time, reason = "OK", now, None
 
         try:
             result = optimizer.solve(planned)
@@ -559,15 +560,17 @@ class Optimization:
                 try:
                     result = optimizer.solve(planned)
                 except Exception:
-                    self.publish_status("no_plan", None, reason)
+                    self.publish_status(
+                        "no_plan", None, reason, config.heat_pump.states
+                    )
                     raise
             else:
-                self.publish_status("no_plan", None, reason)
+                self.publish_status("no_plan", None, reason, config.heat_pump.states)
                 raise
 
         # Only a whole plan: one of the hot water alone would, followed, leave
         # the zone without its runs where an older whole one still has them.
-        if status == "ok":
+        if status == "OK":
             self.state_manager.update_plan(
                 Plan(made=now, times=forecast_times, result=result)
             )
@@ -679,7 +682,7 @@ class Optimization:
             optimizer.floor_circuit_model,
             optimizer.space_cop_model,
         )
-        self.publish_status(status, plan_time, reason)
+        self.publish_status(status, plan_time, reason, config.heat_pump.states)
         # Last, so it reads after what was published: the day's sensors, then
         # its tables (see log_day_costs).
         self.log_day_costs(
@@ -756,13 +759,20 @@ class Optimization:
         return f"{type(error).__name__}: {text}"[:80]
 
     def publish_status(
-        self, status: str, plan_time: datetime | None, reason: str | None
+        self,
+        status: str,
+        plan_time: datetime | None,
+        reason: str | None,
+        heat_pump_states: HeatPumpStates,
     ) -> None:
-        """Whether the plan in force was solved now ('ok'), is a previous one
+        """Whether the plan in force was solved now ('OK'), is a previous one
         followed ('previous_plan'), the hot water's alone ('dhw_only'),
         or there is none ('no_plan'); when the plan in force was made and
         why the last solve failed. An automation warns on the plan's age: a
-        job that never gets this far leaves it to grow too."""
+        job that never gets this far leaves it to grow too.
+
+        With it the heat pump state's label per mode, so the blueprint
+        follows the config rather than its own copy."""
 
         self.home_assistant.set_state(
             self.STATUS_ENTITY,
@@ -771,6 +781,7 @@ class Optimization:
                 "friendly_name": "Home Optimizer status",
                 "plan_time": plan_time.isoformat() if plan_time else None,
                 "reason": reason,
+                "heat_pump_states": heat_pump_states.model_dump(),
             },
         )
 
@@ -2004,10 +2015,10 @@ class Optimization:
             logger.info("Zone not planned: no zone estimate at %s", times[0])
             return zone, None
 
-        # Only cooling keeps the floor above the dew point.
-        dew_point_c = (
-            self._dew_point_forecast(state, times, mpc_config) if cooling else []
-        )
+        # Only cooling keeps the floor above the dew point; forecast all year
+        # all the same, so the dashboard draws it while heating too.
+        forecast_c = self._dew_point_forecast(state, times, mpc_config)
+        dew_point_c = forecast_c if cooling else []
 
         if dew_point_c is None:
             logger.info(
@@ -2097,6 +2108,11 @@ class Optimization:
             zone_living_air_gain_w=gain("living_air_gain_w"),
             zone_living_sun_w=tuple(planned["living_sun_w"].fillna(0.0)),
             zone_rest_sun_w=tuple(planned["rest_sun_w"].fillna(0.0)),
+            zone_ground_c=tuple(
+                ground_temperature_c(
+                    [to_local_time(t).timetuple().tm_yday for t in times]
+                ).tolist()
+            ),
             # Beyond the forecast the envelope a day earlier, else the nearest.
             zone_envelope_w_per_k=tuple(
                 self.state_manager.extend_forecast(
@@ -2117,8 +2133,11 @@ class Optimization:
         )
 
         # The measurements start at local midnight, so any hot water among
-        # them was today's.
-        if cooling and config.building.dhw_after_cooling:
+        # them was today's. Heating too: the zone's hand-over search reads
+        # its days and alternates on where tomorrow begins - without them it
+        # only ever tried earlier (real data, 17 Nov 2026: hot water kept at
+        # 11:30 at 4 degC, at 13:45 1.4 ct cheaper).
+        if not cooling or config.building.dhw_after_cooling:
             inputs["zone_local_day"] = tuple(
                 to_local_time(t).toordinal() for t in times
             )
@@ -2341,6 +2360,13 @@ class Optimization:
     # never another value in 60 days). Between steps the thermostat rounds,
     # and rounded down a run's setpoint could fall under the room.
     ZONE_SETPOINT_STEP_C = 0.5
+    # How far a run's room setpoint stays past the room as last measured (K):
+    # the thermostat reads the room continuously, Home Assistant about every 30
+    # minutes, so the setpoint has to stay ahead of what the room can do in
+    # one report and a replan (35 min). Largest in Jun-Nov 2026: +0.86 K
+    # heating (7 Oct, morning sun, no run; within runs +0.47 K), -0.22 K
+    # cooling.
+    ZONE_SETPOINT_MARGIN_K = 1.0
 
     @classmethod
     def zone_setpoint_c(
@@ -2349,26 +2375,27 @@ class Optimization:
         first: int,
         temperatures: tuple[float, ...],
         measured_c: float | None,
-        limit_c: tuple[float, ...] | None,
         cooling: bool,
         tank: tuple[int, ...] = (),
     ) -> str:
         """The room setpoint (deg C) for the zone run starting at step first:
         the least step of ZONE_SETPOINT_STEP_C past the warmest (coolest)
         temperature the plan has the room at from that run's start to the next
-        run's, and a whole step past measured_c, the room now; no further than
-        limit_c where the run starts (the comfort band's edge, None for no
-        limit). temperatures are at each step's start. The run is the
+        run's, and ZONE_SETPOINT_MARGIN_K past measured_c, the room as last
+        measured. temperatures are at each step's start. The run is the
         compressor's: a tank block it hands over to and back (tank) does not
         end it, the floor goes on after it.
 
-        A whole step past the room, so a room the sun warms faster than the
-        plan has it stays below the setpoint until the next replan raises it:
+        Past the room, so a room the sun warms faster than the plan has it
+        stays below the setpoint until the next reading and replan raise it:
         the thermostat reads the air, which the sun warms within minutes and
         which cools as fast once it is gone, while the plan sees the floor and
-        the mass too (7 Nov 2026: +0.4 K in 25 minutes; three runs in Oct-Nov
-        2026 ended at the thermostat, the room 0.03-0.05 K under its setpoint,
-        five minutes before the plan's end)."""
+        the mass too (three runs in Oct-Nov 2026 ended at the thermostat, the
+        room 0.03-0.05 K under its setpoint, five minutes before the plan's
+        end). Not held to the comfort band: the plan ends the run (status),
+        and the sun takes the air past the band's edge, not the floor the plan
+        charges - held there, a sunny room past the edge had the thermostat
+        ask for nothing, and a run to charge the floor never started."""
 
         end = first
 
@@ -2382,6 +2409,7 @@ class Optimization:
         )
         window = temperatures[first : following + 1]
         step = cls.ZONE_SETPOINT_STEP_C
+        margin = cls.ZONE_SETPOINT_MARGIN_K
 
         # Strictly past the plan's: at the room's own temperature a thermostat
         # asks for nothing.
@@ -2389,20 +2417,15 @@ class Optimization:
             steps = math.ceil(round(min(window) / step, 6)) - 1
 
             if measured_c is not None:
-                steps = min(steps, math.floor(round(measured_c / step, 6)) - 1)
+                steps = min(steps, math.floor(round((measured_c - margin) / step, 6)))
 
-            setpoint_c = steps * step
-            setpoint_c = max(setpoint_c, limit_c[first]) if limit_c else setpoint_c
         else:
             steps = math.floor(round(max(window) / step, 6)) + 1
 
             if measured_c is not None:
-                steps = max(steps, math.ceil(round(measured_c / step, 6)) + 1)
+                steps = max(steps, math.ceil(round((measured_c + margin) / step, 6)))
 
-            setpoint_c = steps * step
-            setpoint_c = min(setpoint_c, limit_c[first]) if limit_c else setpoint_c
-
-        return f"{setpoint_c:.1f}"
+        return f"{steps * step:.1f}"
 
     # A run heats at the controller's least, more only into solar surplus
     # (user's rule, 12 Nov 2026): the plan's own heat, re-solved every 5
@@ -2716,13 +2739,12 @@ class Optimization:
             # asks the heat pump for heat while the room is below it: what the
             # run warms the room to in the plan, up to the next run - after it
             # too, as the screed gives its heat to the room for hours - and,
-            # for a run under way, above the room as measured. Without that a
-            # run that heats the floor for later, the room already as warm as
-            # the plan has it, asked for nothing (real plan, 25 Oct 2026: 19.8
-            # degC against a room at 19.82). The least published step past
-            # either, never past the comfort band: status says when it ends.
-            # Between runs the comfort band's edge now, so the thermostat asks
-            # for heat (cold) only where the room passed what the plan allows:
+            # above the room as measured. Without that a run that heats the
+            # floor for later, the room already as warm as the plan has it,
+            # asked for nothing (real plan, 25 Oct 2026: 19.8 degC against a
+            # room at 19.82). Status says when it ends. Between runs the
+            # comfort band's edge now, so the thermostat asks for heat (cold)
+            # only where the room passed what the plan allows:
             # left at a run's setpoint the heat pump ran on 20-75 minutes past
             # the plan's end (3-5 Nov 2026). Inside the band, on its step.
             band = (
@@ -2730,6 +2752,8 @@ class Optimization:
                 if data.zone_cooling
                 else data.zone_minimum_temperature
             )
+
+            under_way = hand_over or (running and since is not None)
 
             if serving and first is not None and result.zone_temperatures:
                 room = self.zone_setpoint_c(
@@ -2740,16 +2764,6 @@ class Optimization:
                         state.measurements.building.zone_temperature[-1].value
                         if state.measurements.building.zone_temperature
                         else None
-                    ),
-                    # Within a run under way the plan ends it (status), not
-                    # the comfort band at the thermostat: the sun takes the air
-                    # past the band's edge, not the floor the plan charges.
-                    (
-                        None
-                        if running and since is not None
-                        else data.zone_minimum_temperature
-                        if data.zone_cooling
-                        else data.zone_maximum_temperature
                     ),
                     data.zone_cooling,
                     tank,
@@ -2764,7 +2778,7 @@ class Optimization:
                 # hand-over the target 0.46 K above the room).
                 measured = state.measurements.building.setpoint
 
-                if (hand_over or (running and since is not None)) and measured:
+                if under_way and measured:
                     held = (min if data.zone_cooling else max)(
                         float(room), measured[-1].value
                     )
