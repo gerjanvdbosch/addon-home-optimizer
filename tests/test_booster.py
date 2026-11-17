@@ -108,6 +108,19 @@ def test_a_stratified_tank_holds_the_cold_layer_below_its_sensors():
     )
 
 
+def test_an_emptied_tank_keeps_a_little_warm_water_above_its_top_sensor():
+    """A top 15 degC below its 20 degC surroundings, held 10 K stratified: the
+    layer is the top plus its margin, not the surroundings."""
+
+    model = replace(
+        MIXING_MODEL, cold_layer_above_ambient_k=0.5, cold_layer_above_top_k=1.5
+    )
+
+    assert model.mixed_temperature(15.0, 13.0, 20.0, 10.0) == pytest.approx(
+        14.0 - 0.35 * (14.0 - 16.5)
+    )
+
+
 @pytest.mark.parametrize("gain", [None, 1.3])
 def test_the_cold_layer_is_learned_from_each_runs_closed_heat_balance(gain):
     """Twelve runs on the model above: three rows before (longer than the
@@ -149,7 +162,7 @@ def test_the_cold_layer_is_learned_from_each_runs_closed_heat_balance(gain):
     identifier.model = replace(
         MIXING_MODEL, ua_top_w_per_k=0.0, ua_bottom_w_per_k=0.0, calorimetric_gain=gain
     )
-    fraction, above_ambient_k, spread_k = identifier._identify_cold_layer(
+    fraction, above_ambient_k, spread_k, _ = identifier._identify_cold_layer(
         pd.DataFrame(rows)
     )
 

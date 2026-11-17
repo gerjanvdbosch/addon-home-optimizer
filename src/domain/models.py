@@ -98,6 +98,10 @@ class BoilerThermalModel:
     cold_layer_fraction: float | None = None
     cold_layer_above_ambient_k: float | None = None
     cold_layer_spread_k: float | None = None
+    # How much warmer than the top sensor the layer can be (K): the water above
+    # it, which a draw passes out through the outlet last and the sensor no
+    # longer shows. None caps the layer at the top sensor.
+    cold_layer_above_top_k: float | None = None
     # Where the sensors sit, as the water volume below each (l), and how
     # thick the front between the hot water and the mains water draws let in
     # is (l): what turns the tank's heat into what its sensors read (see
@@ -119,12 +123,17 @@ class BoilerThermalModel:
         tank's surroundings (ambient_c, deg C): read as one constant, it put
         the tank before October's runs 0.9 K too warm (2.6 K on 21 October)
         while the surroundings cooled from 25 to 21 degC. Never warmer than the
-        top sensor: a draw that took the top below the surroundings pushed the
-        warm water above it out through the outlet there, and the layer at the
-        surroundings put an emptied tank 3.4 K above its run's heat balance
-        (real data, 29 October 2026: sensors 15.25/14.75, balance 14.4 degC;
-        over the 5 runs from a top below its surroundings, Jun-Oct 2026,
-        +1.6 K against +0.0 K with the cap). Scalars or arrays."""
+        top sensor by more than cold_layer_above_top_k: a draw that took the
+        top below the surroundings pushed most of the warm water above it out
+        through the outlet there, and the layer at the surroundings put an
+        emptied tank 3.4 K above its run's heat balance (real data, 29 October
+        2026: sensors 15.25/14.75, balance 14.4 degC). Capped at the top sensor
+        itself, the 5 emptied tanks of Jun-Nov 2026 all came out below their
+        balance, which lay 0.1-1.7 K above the top sensor: a little warm water
+        stays above it (the 21 November shower still ran warm with the top
+        sensor at the mains). Each predicted from a fit without it, -3.4 SoC
+        %-points on average became -1.4 (4 of 5 closer), the other runs
+        unchanged. Scalars or arrays."""
 
         average = (top_c + bottom_c) / 2.0
 
@@ -144,9 +153,50 @@ class BoilerThermalModel:
             1.0,
         )
 
-        layer_c = np.minimum(ambient_c + self.cold_layer_above_ambient_k, top_c)
+        layer_c = np.minimum(
+            ambient_c + self.cold_layer_above_ambient_k,
+            top_c + (self.cold_layer_above_top_k or 0.0),
+        )
 
         return average - self.cold_layer_fraction * share * (average - layer_c)
+
+    def heat_at(self, cop: "HeatPumpCOPModel | None", outdoor_c: float | None) -> float:
+        """The heat a running compressor puts into the tank at this outdoor
+        temperature (W), as the tank takes it up (calorimetric_gain): the COP
+        model's calorimetric line (see HeatPumpCOPModel.heat_input_w), or
+        without it or an outdoor temperature the tank's own calorimetric heat
+        (q_in_steady_w) - else q_in_nominal_w, an average over whole runs that
+        includes their ramp and so understates a running compressor."""
+
+        gain = self.calorimetric_gain or 1.0
+
+        if cop is None or outdoor_c is None or not cop.q_in_at_zero_outdoor_w:
+            return (self.q_in_steady_w or self.q_in_nominal_w) * gain
+
+        return float(cop.heat_input_w(outdoor_c)) * gain
+
+    def ramp_seconds_at(
+        self, cop: "HeatPumpCOPModel | None", outdoor_c: float | None
+    ) -> float | None:
+        """How long a compressor started for the tank takes to rise linearly
+        to its heat (s) at this outdoor temperature: the ramp that leaves the
+        COP model's start-up shortfall there short of its heat line (see
+        HeatPumpCOPModel.start_shortfall_at_zero_outdoor_j), else the COP
+        model's or the tank's own ramp timed from the run's start."""
+
+        if (
+            cop is not None
+            and outdoor_c is not None
+            and cop.start_shortfall_at_zero_outdoor_j
+            and cop.q_in_at_zero_outdoor_w
+        ):
+            shortfall_j = (
+                cop.start_shortfall_at_zero_outdoor_j
+                + cop.start_shortfall_per_outdoor_j_per_k * outdoor_c
+            )
+            return max(2.0 * shortfall_j / float(cop.heat_input_w(outdoor_c)), 0.0)
+
+        return (cop and cop.start_ramp_seconds) or self.q_in_ramp_seconds
 
 
 @dataclass
@@ -320,6 +370,11 @@ class BuildingThermalModel:
     # concrete floor that is the living room's ceiling. Zero is no floor of
     # the rest's above the living room - and a model saved before it.
     ua_ceiling_w_per_k: float = 0.0
+    # From the living room's slab down through the insulated ground floor to
+    # the ground below it (W/K): configured (see BuildingConfig.ground_floor_rc),
+    # not fitted - free, folds fitted 0-6 +- 6 W/K (Oct-Nov 2026). Zero is no
+    # floor on the ground - and a model saved before it.
+    ua_ground_w_per_k: float = 0.0
     # Share of the occupants' heat that is in the rest of the house while they
     # sleep: the bedrooms are there. By day it lands by floor area. None is by
     # floor area at night too - a model saved before it.

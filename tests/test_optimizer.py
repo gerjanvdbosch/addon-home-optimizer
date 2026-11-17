@@ -1,4 +1,5 @@
 import dataclasses
+import time
 from dataclasses import replace
 
 import highspy
@@ -32,6 +33,7 @@ from domain.physics import (
 from features import optimizer as optimizer_module
 from features.optimizer import (
     MIP_ABSOLUTE_GAP_EUR,
+    PLAN_HOLD_EUR,
     W_PER_KW,
     MPCOptimizer,
     TankPlan,
@@ -605,6 +607,10 @@ def test_the_plan_is_solved_apart_from_its_warm_start(monkeypatch):
         return run(highs)
 
     monkeypatch.setattr(highspy.Highs, "run", recorded)
+    # The plan's search after the program runs instances of its own.
+    monkeypatch.setattr(
+        MPCOptimizer, "_search", lambda self, *args: (None, float("inf"), False)
+    )
 
     target = [10.0] * len(SOLAR_FORECAST_W)
     target[18] = 45.0
@@ -1148,6 +1154,71 @@ def test_a_replan_tries_handing_the_zone_over_to_the_tank_earlier_or_later(
     assert start + shift in first_steps
 
 
+@pytest.mark.parametrize(("tomorrow", "begun"), [(20, False), (21, False), (21, True)])
+def test_a_block_planned_for_now_moves_until_the_heat_pump_begins_it(
+    monkeypatch, tomorrow, begun
+):
+    """The previous plan's block at the quarter under way is not under way
+    until the tank's run is, and is tried later either quarter hour - there
+    is no earlier: held off by hand, every replan planned hot water for now
+    and none tried handing the floor run over later (real data, 17 Nov
+    2026)."""
+
+    num_steps = len(SOLAR_FORECAST_W)
+    target = [10.0] * num_steps
+    target[num_steps - 6 : num_steps - 2] = [45.0] * 4
+    zone_ends = []
+    plan_tank = optimizer_module.plan_tank
+
+    def recording(tank, zone_on=(), *args):
+        zone_ends.extend(
+            k for k in range(1, len(zone_on)) if zone_on[k - 1] and not zone_on[k]
+        )
+        return plan_tank(tank, zone_on, *args)
+
+    monkeypatch.setattr(optimizer_module, "plan_tank", recording)
+    MPCOptimizer(
+        THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL, building_model=BUILDING_MODEL
+    ).solve(
+        _zone_input(
+            target_temperature_top=tuple(target),
+            boiler_on_current=begun,
+            space_on_current=not begun,
+            space_elapsed_hours=0.0 if begun else 2.0,
+            previous_space_on=(0,) * num_steps,
+            previous_tank_on=tuple(int(k < 5) for k in range(num_steps)),
+            zone_local_day=tuple(int(k >= tomorrow) for k in range(num_steps)),
+        )
+    )
+
+    assert (2 in zone_ends) == (not begun)
+
+
+def test_the_plans_search_is_never_dearer_than_the_programs_plan():
+    """The search after the program starts from the program's own plan and
+    keeps a move only where it makes the plan cheaper, priced by the same
+    program with the plan's on/off steps held - to the program's own cost
+    where nothing moved."""
+
+    target = [10.0] * len(SOLAR_FORECAST_W)
+    target[18] = 45.0
+    data = _zone_input(target_temperature_top=tuple(target))
+    optimizer = MPCOptimizer(
+        THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL, building_model=BUILDING_MODEL
+    )
+    tank = optimizer._tank_setting(data)
+    result, chosen = optimizer._solve_with_zone(data, tank, time.monotonic() + 60)
+    planned = (
+        tuple(int(on) for on in result.space_schedule),
+        tuple(on for on, _ in chosen),
+        tuple(on for _, on in chosen),
+    )
+    plan, cost, held = optimizer._search(data, tank, time.monotonic() + 5, planned)
+
+    assert plan is not None
+    assert cost <= result.objective_value + (PLAN_HOLD_EUR if held else 1e-6)
+
+
 @pytest.mark.parametrize(("pause", "holds"), [(1, False), (2, True)])
 def test_the_compressor_never_pauses_for_a_single_quarter(pause, holds):
     """A pause shorter than MPCConfig.heat_pump_min_off_steps is a start for
@@ -1400,7 +1471,7 @@ def test_a_zone_run_handed_over_by_the_tank_takes_the_loops_heat():
     for k in range(len(result.schedule) - 1):
         floor_w = result.space_heat_w[k] + handover_j / 900.0 * (k in handed)
         state = a_d @ state + b_d @ np.array(
-            [data.ambient_temperature, 0.0, 0.0, 0.0, floor_w, 0.0, 0.0, 0.0, 0.0]
+            [data.ambient_temperature, 0.0, 0.0, 0.0, floor_w, 0.0, 0.0, 0.0, 0.0, 0.0]
         )
 
         assert float(zone_observation(BUILDING_MODEL) @ state) == pytest.approx(
@@ -1643,9 +1714,10 @@ def test_without_an_identified_ramp_every_step_is_a_full_one():
     )
 
 
-def test_a_higher_ceiling_buffers_the_sun_in_the_floor_and_the_ceiling_holds():
+def test_a_higher_ceiling_buffers_the_sun_in_the_floor_and_the_ceiling_bends():
     """Room above the target is what a floor buffer is charged into: with it the
-    plan moves heat into the sunny hours, and never past the ceiling."""
+    plan moves heat into the sunny hours. Past the heating ceiling the room
+    costs comfort, squared, so the plan goes a few tenths beyond it at most."""
 
     steps = 96
     hour = (np.arange(steps) * 0.25 + 6.0) % 24.0
@@ -1683,11 +1755,11 @@ def test_a_higher_ceiling_buffers_the_sun_in_the_floor_and_the_ceiling_holds():
         result = optimizer.solve(
             replace(data, zone_maximum_temperature=(ceiling_c,) * steps)
         )
-        assert max(result.zone_temperatures) <= ceiling_c + 1e-6
+        assert max(result.zone_temperatures) <= ceiling_c + 0.3
 
         return float(np.asarray(result.space_heat_w)[sunny].sum())
 
-    assert sunny_heat(22.0) > 1.5 * sunny_heat(20.3)
+    assert sunny_heat(22.0) > 1.3 * sunny_heat(20.3)
 
 
 def _cold_day(steps: int = 96, **overrides):
@@ -1891,7 +1963,7 @@ def test_a_plan_through_the_living_rooms_loops_alone_heats_its_floor():
     for k in range(len(heat) - 1):
         moved = (1.0 - share) * heat[k] if closed[k] else 0.0
         state = a_d @ state + b_d @ np.array(
-            [5.0, 150.0, 0.0, 0.0, heat[k], moved, 0.0, 0.0, 0.0]
+            [5.0, 150.0, 0.0, 0.0, heat[k], moved, 0.0, 0.0, 0.0, 0.0]
         )
         assert living_floor[k + 1] == pytest.approx(state[2], abs=1e-4)
 
@@ -1908,7 +1980,7 @@ def test_a_rest_rooms_loops_open_where_left_alone_it_would_be_below_its_setpoint
 
     for _ in range(47):
         unheated.append(
-            a_d @ unheated[-1] + b_d @ np.array([5.0, 150.0, 0, 0, 0, 0, 0, 0, 0])
+            a_d @ unheated[-1] + b_d @ np.array([5.0, 150.0, 0, 0, 0, 0, 0, 0, 0, 0])
         )
 
     rest_row = zone_observations(TWO_NODE)[1]
@@ -2443,14 +2515,17 @@ def _mild_day(below_k: float, sun_w: float = 0.0, weight: float = 0.5):
 def test_a_band_lets_the_morning_dip_that_the_sun_brings_back():
     """Held to its target, the zone is heated in the morning; with a band
     below it the plan lets the morning dip go where the sun brings the zone
-    back - never past the band's edge."""
+    back - never past the band's edge - and heats far less then: what it
+    still heats is kept through the sunny hours for the evening, the
+    ceiling it passes priced as comfort."""
 
     hour, target, exact = _mild_day(0.0, sun_w=2000.0)
     _, _, banded = _mild_day(1.0, sun_w=2000.0)
     morning = hour < 10.0
+    exact_morning_w = np.asarray(exact.space_heat_w)[morning].sum()
 
-    assert np.asarray(exact.space_heat_w)[morning].sum() > 0.0
-    assert np.asarray(banded.space_heat_w)[morning].sum() == pytest.approx(0.0)
+    assert exact_morning_w > 0.0
+    assert np.asarray(banded.space_heat_w)[morning].sum() < 0.5 * exact_morning_w
     assert sum(banded.space_heat_w) < sum(exact.space_heat_w)
     assert (np.asarray(banded.zone_temperatures) >= target - 1.0 - 1e-6).all()
 
@@ -3115,7 +3190,7 @@ def test_a_cooling_run_takes_its_ramp_from_the_floor_in_the_step_it_starts():
 
     def zone_after(floor_w: float) -> float:
         state = a_d @ np.array(data.zone_state) + b_d @ np.array(
-            [30.0, 150.0, 0.0, 0.0, floor_w, 0.0, 0.0, 0.0, 0.0]
+            [30.0, 150.0, 0.0, 0.0, floor_w, 0.0, 0.0, 0.0, 0.0, 0.0]
         )
 
         return float(zone_observation(TWO_NODE) @ state)

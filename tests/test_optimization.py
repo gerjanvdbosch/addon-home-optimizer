@@ -199,31 +199,26 @@ FALLING = (19.75, 19.7, 19.65, 19.6)
 
 
 @pytest.mark.parametrize(
-    ("schedule", "temperatures", "measured_c", "limit_c", "cooling", "expected"),
+    ("schedule", "temperatures", "measured_c", "cooling", "expected"),
     [
         # A run under way past a room warmer than the plan has it, which it
-        # heats for later: a whole step past the room, or the thermostat asks
-        # for nothing as soon as the sun warms its air. In half degrees, the
-        # thermostat's step.
-        ((1, 1, 0, 0), FALLING, 19.82, None, False, "20.5"),
-        # At a step of its own: still strictly past it.
-        ((1, 1, 0, 0), FALLING, 20.0, None, False, "20.5"),
+        # heats for later: the margin past the room, or the thermostat asks
+        # for nothing once the sun warms its air between readings. In half
+        # degrees, the thermostat's step.
+        ((1, 1, 0, 0), FALLING, 19.82, False, "21.0"),
+        ((1, 1, 0, 0), FALLING, 20.6, False, "22.0"),
+        # At a step of its own: the margin exactly.
+        ((1, 1, 0, 0), FALLING, 20.0, False, "21.0"),
         # The next run's temperatures are not this run's.
-        ((1, 0, 1, 1), (19.75, 19.7, 19.65, 20.4), None, None, False, "20.0"),
-        # Never past the comfort band.
-        ((1, 1, 0, 0), FALLING, 20.1, (20.0,) * 4, False, "20.0"),
-        ((1, 1, 0, 0), FALLING, 19.82, (19.5,) * 4, False, "19.5"),
+        ((1, 0, 1, 1), (19.75, 19.7, 19.65, 20.4), None, False, "20.0"),
         # Cooling the other way.
-        ((1, 1, 0, 0), FALLING, None, None, True, "19.5"),
+        ((1, 1, 0, 0), FALLING, None, True, "19.5"),
+        ((1, 1, 0, 0), FALLING, 19.6, True, "18.5"),
     ],
 )
-def test_the_zone_setpoint(
-    schedule, temperatures, measured_c, limit_c, cooling, expected
-):
+def test_the_zone_setpoint(schedule, temperatures, measured_c, cooling, expected):
     assert (
-        Optimization.zone_setpoint_c(
-            schedule, 0, temperatures, measured_c, limit_c, cooling
-        )
+        Optimization.zone_setpoint_c(schedule, 0, temperatures, measured_c, cooling)
         == expected
     )
 
@@ -236,12 +231,12 @@ def test_a_tank_block_within_the_run_does_not_end_its_setpoint():
 
     assert (
         Optimization.zone_setpoint_c(
-            (1, 0, 1, 1), 0, temperatures, None, None, False, tank=(0, 1, 0, 0)
+            (1, 0, 1, 1), 0, temperatures, None, False, tank=(0, 1, 0, 0)
         )
         == "20.0"
     )
     assert (
-        Optimization.zone_setpoint_c((1, 0, 1, 1), 0, temperatures, None, None, False)
+        Optimization.zone_setpoint_c((1, 0, 1, 1), 0, temperatures, None, False)
         == "19.5"
     )
 
@@ -270,30 +265,34 @@ def test_a_run_under_way_holds_the_thermostats_setpoint():
     assert published(19.0) == "20.0"
 
 
-def test_a_run_under_way_is_not_ended_by_the_band_at_the_thermostat():
-    """The sun takes the room past the band's edge within a run: the setpoint
-    stays a step past it, the plan ends the run; a run about to start is
-    still held to the band."""
+def test_the_band_does_not_hold_the_thermostat_below_a_sunny_room():
+    """The sun takes the room past the band's edge: the setpoint stays the
+    margin past it - at a start, within a run and at a hand-over from the tank
+    - and the plan ends the run; held to the band the thermostat asked for
+    nothing and the run never started."""
 
-    def published(since: list[SeriesPoint]) -> str:
+    def published(
+        tank: tuple[int, ...], zone: tuple[int, ...], since: list[SeriesPoint]
+    ) -> str:
         state = State()
         state.measurements.building.zone_temperature = [
             SeriesPoint(time=START, value=20.6)
         ]
         states = _zone_states(
-            (0, 0, 0, 0),
-            (1, 1, 0, 0),
+            tank,
+            zone,
             room_c=(19.2, 19.24, 19.6, 19.83),
             state=state,
             heat_pump_state=since,
-            maximum_c=(20.5,) * 4,
+            maximum_c=(20.0,) * 4,
         )
         return states[Optimization.ZONE_SETPOINT_ENTITY][0]
 
     under_way = [SeriesPoint(time=START - timedelta(hours=1), value="Verwarmen")]
 
-    assert published(under_way) == "21.5"
-    assert published([]) == "20.5"
+    assert published((0, 0, 0, 0), (1, 1, 0, 0), []) == "22.0"
+    assert published((0, 0, 0, 0), (1, 1, 0, 0), under_way) == "22.0"
+    assert published((1, 1, 0, 0), (0, 0, 1, 1), []) == "22.0"
 
 
 def test_the_zone_is_set_up_from_the_tanks_start_when_its_run_follows():
@@ -1779,13 +1778,16 @@ def test_the_status_says_which_plan_is_in_force_and_why_the_last_failed():
         "ValueError: no forecast"
     )
 
-    optimization.publish_status("previous_plan", START, "infeasible")
+    optimization.publish_status("previous_plan", START, "infeasible", HeatPumpStates())
     state, attributes = home_assistant.states[Optimization.STATUS_ENTITY]
 
     assert state == "previous_plan"
     assert attributes["plan_time"] == START.isoformat()
     assert attributes["reason"] == "infeasible"
+    # For the blueprint, which follows the config's heat pump state labels.
+    assert attributes["heat_pump_states"]["dhw"] == "SWW"
+    assert attributes["heat_pump_states"]["off"] == "Uit"
 
-    optimization.publish_status("ok", START, None)
+    optimization.publish_status("OK", START, None, HeatPumpStates())
 
     assert home_assistant.states[Optimization.STATUS_ENTITY][1]["reason"] is None

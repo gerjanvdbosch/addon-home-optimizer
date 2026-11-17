@@ -1,6 +1,7 @@
 import logging
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -9,7 +10,11 @@ from scipy.optimize import least_squares
 from domain.config import Config, HeatPumpStates
 from domain.dataset import DatasetDefinition
 from domain.dynamics import discrete_steps, discretize_zoh
-from domain.models import TANK_SENSOR_RESOLUTION_K, BoilerThermalModel
+from domain.models import (
+    TANK_SENSOR_RESOLUTION_K,
+    BoilerThermalModel,
+    HeatPumpCOPModel,
+)
 from domain.mpc import MPCConfig
 from domain.physics import (
     CP_WATER_J_PER_KG_K,
@@ -338,8 +343,11 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
     INITIAL_UA_MIX_ACTIVE_W_PER_K = 700.0
     INITIAL_Q_IN_NOMINAL_W = 4500.0
 
-    def __init__(self) -> None:
+    def __init__(self, models_path: Path | None = None) -> None:
         super().__init__()
+        # Where the DHW COP model is found, whose heat line and start-up the
+        # plan runs on (see _planner_run_errors).
+        self.models_path = models_path
         # Matches BoilerConfig's own default; overwritten by dataset() with the
         # configured volume once available.
         self.volume_l: float = 200.0
@@ -489,17 +497,29 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             )
 
             # The interval a run stops in counts too (see _stop_interval): its
-            # heat is real, and after the stop the loop carries no temperature
-            # difference to speak of. Only the heat balance of a run uses it
-            # (see _identify_cold_layer); the ODE heats only while boiler_on.
-            valid = (df["boiler_on"] | self._stop_interval(df)) & (
-                flow_lpm > self.MIN_FLOW_LPM
-            )
+            # heat is real. Only the heat balance of a run uses it (see
+            # _identify_cold_layer); the ODE heats only while boiler_on.
+            stop = self._stop_interval(df)
+            valid = (df["boiler_on"] | stop) & (flow_lpm > self.MIN_FLOW_LPM)
 
             q_calorimetric_w = (
                 ((RHO_WATER_KG_PER_L / 60.0) * CP_WATER_J_PER_KG_K)
                 * flow_lpm
                 * delta_t_water
+            )
+            # A run's first minute reads the loop's standing water (~18 l at
+            # ~18 l/min) coming back, not the tank: after space heating that is
+            # floor water. A run handed over to space heating stops in a minute
+            # whose supply already feeds the floor (up to ~21 kW read against
+            # its cold return), so that minute counts at most the run's last.
+            # Runs between two heating spells closed their heat balance 0.88 K
+            # warm without either, 0.13 K with both; all runs' tank before the
+            # run 0.76 -> 0.67 K, the later 30% fitted on the rest 0.95 ->
+            # 0.70 K (real data, 152 runs, Jun-Nov 2026). A frame that opens
+            # mid-run does not open on its first minute.
+            first = df["boiler_on"] & ~df["boiler_on"].shift(fill_value=True)
+            q_calorimetric_w = q_calorimetric_w.mask(first, 0.0).mask(
+                stop, np.fmin(q_calorimetric_w, q_calorimetric_w.shift())
             )
 
             df["q_in_override_w"] = q_calorimetric_w.where(valid)
@@ -929,9 +949,12 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         # The standing loss from the rest after runs needs the cold layer, read
         # from the runs' heat balance with this first fit's loss; a run's hour
         # of it is small, and the layer is read again below with the final one.
-        self.model.cold_layer_fraction, self.model.cold_layer_above_ambient_k, _ = (
-            self._identify_cold_layer(df)
-        )
+        (
+            self.model.cold_layer_fraction,
+            self.model.cold_layer_above_ambient_k,
+            _,
+            self.model.cold_layer_above_top_k,
+        ) = self._identify_cold_layer(df)
         standing_loss = self._identify_standing_loss(train_df)
 
         if standing_loss is not None:
@@ -1217,6 +1240,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             self.model.cold_layer_fraction,
             self.model.cold_layer_above_ambient_k,
             self.model.cold_layer_spread_k,
+            self.model.cold_layer_above_top_k,
         ) = self._identify_cold_layer(df)
         # Against the mixed tank, so after the cold layer.
         self.model.supply_margin_k = self._identify_supply_margin(df)
@@ -1239,10 +1263,11 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         if self.model.cold_layer_fraction is not None:
             logger.info(
                 "Boiler thermal calibration: %.0f%% of the tank is a layer at an "
-                "effective %+.1f K from its surroundings the sensors do not show, "
-                "once %.1f K stratified.",
+                "effective %+.1f K from its surroundings (at most %.1f K above the "
+                "top sensor) the sensors do not show, once %.1f K stratified.",
                 100 * self.model.cold_layer_fraction,
                 self.model.cold_layer_above_ambient_k,
+                self.model.cold_layer_above_top_k,
                 self.model.cold_layer_spread_k,
             )
 
@@ -1756,9 +1781,10 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
 
     def _identify_cold_layer(
         self, df: pd.DataFrame
-    ) -> tuple[float | None, float | None, float | None]:
+    ) -> tuple[float | None, float | None, float | None, float | None]:
         """(the layer's share of the volume, its temperature above the tank's
-        surroundings K, stratification K at which it is full) from the closed
+        surroundings K, stratification K at which it is full, how much warmer
+        than the top sensor it can be K) from the closed
         heat balance of
         each heat pump run; None for each without enough runs, or for a fit with
         no physical meaning.
@@ -1838,7 +1864,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             )
 
         if len(starts) < self.MIN_COLD_LAYER_RUNS:
-            return None, None, None
+            return None, None, None, None
 
         top_c, bottom_c, ambient_c, held_k, mean_c = map(
             np.asarray, zip(*starts, strict=True)
@@ -1851,7 +1877,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         spread_k = float(np.median(stratification_k))
 
         if spread_k <= self.MIXED_SPREAD_K:
-            return None, None, None
+            return None, None, None, None
 
         share = np.clip(stratification_k / spread_k, 0.0, 1.0)
         # mean - average = -fraction * share * (average - ambient - layer),
@@ -1863,7 +1889,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         )
 
         if not 0.0 < fraction < 1.0:
-            return None, None, None
+            return None, None, None, None
 
         layer_k = float(fraction_layer / fraction)
         # Somewhere between freezing and the hottest the tank read.
@@ -1871,32 +1897,38 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         highest_k = float(top_c.max() - ambient_c.max())
 
         if not lowest_k < layer_k < highest_k:
-            return None, None, None
+            return None, None, None, None
 
         # The stratification at which the layer is full is learned with the
         # rest, from that start: the median stratification only set a scale,
         # and the layer fills well before it (real data: 2.65 K against 7.5 K;
         # the tank's mean before a run within 0.86 K instead of 1.2 K on runs
         # left out of the fit).
-        # Never warmer than the top sensor, as mixed_temperature reads it.
+        # At most above_top warmer than the top sensor, as mixed_temperature
+        # reads it: never warmer than the hottest the top read, nor below it.
         def residuals(p: np.ndarray) -> np.ndarray:
-            f, layer, spread = p
+            f, layer, spread, above_top = p
             share = np.clip(stratification_k / spread, 0.0, 1.0)
-            layer_c = np.minimum(ambient_c + layer, top_c)
+            layer_c = np.minimum(ambient_c + layer, top_c + above_top)
             return average_c - f * share * (average_c - layer_c) - mean_c
 
         max_spread_k = float(stratification_k.max())
         fit = least_squares(
             residuals,
-            [fraction, layer_k, min(spread_k, max_spread_k)],
+            [fraction, layer_k, min(spread_k, max_spread_k), 0.0],
             bounds=(
-                [0.0, lowest_k, self.MIXED_SPREAD_K],
-                [1.0, highest_k, max(max_spread_k, spread_k)],
+                [0.0, lowest_k, self.MIXED_SPREAD_K, 0.0],
+                [
+                    1.0,
+                    highest_k,
+                    max(max_spread_k, spread_k),
+                    float(top_c.max() - top_c.min()),
+                ],
             ),
         )
-        fraction, layer_k, spread_k = map(float, fit.x)
+        fraction, layer_k, spread_k, above_top_k = map(float, fit.x)
 
-        return fraction, layer_k, spread_k
+        return fraction, layer_k, spread_k, above_top_k
 
     def _identify_heat_input_ramp(
         self, df: pd.DataFrame
@@ -2087,9 +2119,13 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
     # top sensor drops as a run starts (median 5 K over 50 runs).
     PLANNER_CHECK_SETTLE_S = 900.0
 
-    def _planner_run_errors(self, df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    def _planner_run_errors(
+        self, df: pd.DataFrame, cop: HeatPumpCOPModel | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Replays MPCOptimizer's single-node planning model (lumped_tank_state_space
-        with q_in_steady_w and its ramp while on) over every real heating run in
+        with the heat it plans: BoilerThermalModel.heat_at the outdoor
+        temperature, on its ramp from a start but not where the zone hands the
+        running compressor over) over every real heating run in
         `df` it can follow without a data gap or a following run interfering,
         from the tank as the plan reads it at the run's start - mixed, the cold
         layer below the sensors included (see BoilerThermalModel
@@ -2137,6 +2173,12 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             else np.zeros(len(df), dtype=bool)
         )
         heat_pump_max_c = model.heat_pump_max_tank_temperature_c
+        outdoor_c = (
+            pd.to_numeric(df["T_outdoor"], errors="coerce").to_numpy()
+            if "T_outdoor" in df.columns
+            else np.full(len(df), np.nan)
+        )
+        state = df["state"].to_numpy()
         max_gap_seconds = self.MAX_DT_SECONDS_MULTIPLE * float(
             np.median(np.diff(seconds))
         )
@@ -2168,6 +2210,16 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
                 continue
 
             T = T_tank[start]
+            # As the plan has it: a run the zone hands over is at speed, one
+            # the compressor starts for rises to its heat at the outdoor
+            # temperature it starts at (see MPCOptimizer._ramp_fraction).
+            ramp = (
+                None
+                if start > 0 and state[start - 1] == self.states.heating
+                else model.ramp_seconds_at(
+                    cop, None if np.isnan(outdoor_c[start]) else float(outdoor_c[start])
+                )
+            )
 
             for i in range(start, settled):
                 dt = float(seconds[i + 1] - seconds[i])
@@ -2176,7 +2228,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
                 a_d, b_d = discretized[dt]
 
                 # Same heat sources MPCOptimizer plans with: the booster at its
-                # identified heat, the heat pump at q_in_nominal_w but never
+                # identified heat, the heat pump at its heat line but never
                 # lifting the tank past its own limit (it modulates down there).
                 booster_step = bool(on[i] and booster[i])
                 booster_heat_w = model.booster_heat_w
@@ -2184,16 +2236,14 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
                 if booster_step and booster_heat_w is not None:
                     q_in = booster_heat_w
                 elif on[i]:
-                    # Coming up to speed, exactly as the optimizer plans it
-                    # (see MPCOptimizer._ramp_fraction): the step's mean share
-                    # of a linear rise. Its share at the step's start instead
-                    # left out half a step of the ramp - 0.28 kWh a run, and
-                    # every run 1.2 K colder than the plan really makes it.
-                    q_in = (model.q_in_steady_w or model.q_in_nominal_w) * (
-                        model.calorimetric_gain or 1.0
+                    q_in = model.heat_at(
+                        cop, None if np.isnan(outdoor_c[i]) else float(outdoor_c[i])
                     )
-                    ramp = model.q_in_ramp_seconds
 
+                    # Coming up to speed: the step's mean share of a linear
+                    # rise. Its share at the step's start instead left out half
+                    # a step of the ramp - 0.28 kWh a run, and every run 1.2 K
+                    # colder than the plan really makes it.
                     if ramp:
                         t0 = seconds[i] - seconds[start]
                         t1 = t0 + dt
@@ -2457,9 +2507,17 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
                     )
 
         # The two-node rollout above uses measured heat input where available;
-        # MPCOptimizer plans with the single-node model and q_in_nominal_w
-        # instead, so that model is scored separately, per real heating run.
-        first_step_errors, run_end_errors = self._planner_run_errors(test_df)
+        # MPCOptimizer plans with the single-node model and the DHW COP
+        # model's heat line instead, so that model is scored separately, per
+        # real heating run. Imported here: features.cop imports this module.
+        from features.cop import HeatPumpCOPIdentifier
+
+        cop = HeatPumpCOPIdentifier(key="dhw")
+
+        if self.models_path is not None:
+            cop.load(self.models_path)
+
+        first_step_errors, run_end_errors = self._planner_run_errors(test_df, cop.model)
 
         def _median_and_mae(errors: np.ndarray) -> tuple[float, float]:
             if errors.size == 0:
@@ -2470,11 +2528,11 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         run_end_bias_k, run_end_mae_k = _median_and_mae(run_end_errors)
 
         logger.info(
-            "Boiler thermal validation, planning model (single node, q_in_steady_w="
-            "%.0f W) over %d heating runs: after the first %.0f min median "
+            "Boiler thermal validation, planning model (single node, %s) over %d "
+            "heating runs: after the first %.0f min median "
             "error=%+.2f K, MAE=%.2f K | %.0f min after the run median "
             "error=%+.2f K, MAE=%.2f K (planned minus measured).",
-            self.model.q_in_steady_w or self.model.q_in_nominal_w,
+            "COP heat line" if cop.model is not None else "tank's own heat",
             run_end_errors.size,
             MPCConfig().step_hours * 60.0,
             first_step_bias_k,
@@ -2700,6 +2758,17 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             aggregation="mean",
             fill="none",
         )
+
+        # The outdoor temperature the plan's heat line and start-up are read at
+        # (see _planner_run_errors).
+        if config.heat_pump.outdoor_temperature is not None:
+            builder = builder.timeseries(
+                "T_outdoor",
+                config.heat_pump.outdoor_temperature,
+                interval=self.SAMPLE_INTERVAL,
+                aggregation="mean",
+                fill="previous",
+            )
 
         # Optional defrost sensor: its heat is taken from the tank (see
         # prepare). The share of each minute it lasted, any of it counted: the

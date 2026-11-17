@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from domain.config import HeatPumpStates
 from domain.dynamics import discretize_zoh
 from domain.models import BoilerThermalModel
 from domain.physics import (
@@ -1058,11 +1059,13 @@ def test_calorimetric_q_in_ignores_stale_flow_after_shutoff():
     # Input row 1 (idle, no flow) -> prepared index 0: no override.
     assert np.isnan(q_in_override[0])
 
-    # Input rows 2-4 (SWW, ramping flow/deltaT) -> prepared indices 1-3: a real,
+    # Input rows 2-4 (SWW, ramping flow/deltaT) -> prepared indices 1-3: the
+    # first row is the loop's standing water coming back (none), then a real,
     # increasing calorimetric power, matching the formula directly.
-    expected = (1.0 / 60.0) * 4186.0 * np.array([10.0 * 5.0, 12.0 * 9.0, 14.0 * 11.0])
-    assert np.allclose(q_in_override[1:4], expected)
-    assert np.all(np.diff(q_in_override[1:4]) > 0)  # genuinely time-varying
+    assert q_in_override[1] == 0.0
+    expected = (1.0 / 60.0) * 4186.0 * np.array([12.0 * 9.0, 14.0 * 11.0])
+    assert np.allclose(q_in_override[2:4], expected)
+    assert q_in_override[3] > q_in_override[2]  # genuinely time-varying
 
     # Input rows 5-6 (state="Uit" but flow stale at 14 L/min - the exact
     # real-world artifact) -> prepared indices 4-5: the interval the run stopped
@@ -1073,6 +1076,34 @@ def test_calorimetric_q_in_ignores_stale_flow_after_shutoff():
 
     # Input row 7 (idle, flow finally reset to 0) -> prepared index 6: no override.
     assert np.isnan(q_in_override[6])
+
+
+def test_a_run_handed_over_to_space_heating_stops_on_at_most_its_last_heat():
+    """The minute a run hands over to space heating already feeds the floor:
+    its hot supply over the floor's cold return is no heat for the tank."""
+
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    df = pd.DataFrame(
+        {
+            "time": pd.to_datetime(
+                [start + timedelta(seconds=DT_SECONDS * i) for i in range(6)],
+                utc=True,
+            ),
+            "T_ambient": 20.0,
+            "T_top": 45.0,
+            "T_bottom": 45.0,
+            "state": ["Uit", "SWW", "SWW", "SWW", "Verwarmen", "Verwarmen"],
+            "flow_lpm": 14.0,
+            "T_supply": [30.0, 40.0, 48.0, 50.0, 50.0, 30.0],
+            "T_return": [30.0, 35.0, 40.0, 42.0, 25.0, 25.0],
+        }
+    )
+
+    q_in_override = BoilerThermalIdentifier().prepare(df)["q_in_override_w"]
+    last_run_w = (1.0 / 60.0) * 4186.0 * 14.0 * 8.0
+
+    assert q_in_override.iloc[2] == pytest.approx(last_run_w)
+    assert q_in_override.iloc[3] == pytest.approx(last_run_w)
 
 
 def test_calorimetric_q_in_is_zero_when_supply_has_not_yet_exceeded_return():
@@ -1311,10 +1342,13 @@ def test_ua_mix_ceiling_binds_and_stays_within_computed_value(monkeypatch):
     # Confirms the bound actually bound something here, rather than being loose.
 
 
-def _single_node_runs(start_delay_s: float) -> tuple[BoilerThermalModel, pd.DataFrame]:
+def _single_node_runs(
+    start_delay_s: float, state_before: str = HeatPumpStates().off
+) -> tuple[BoilerThermalModel, pd.DataFrame]:
     """Four 45-minute heating runs whose tank average follows the single-node
     planning model (constant q_in_nominal_w while on) exactly, except that the
-    tank only starts warming `start_delay_s` into each run."""
+    tank only starts warming `start_delay_s` into each run; the heat pump in
+    `state_before` until each run."""
 
     model = BoilerThermalModel(
         volume_l=TRUE_VOLUME_L,
@@ -1351,6 +1385,7 @@ def _single_node_runs(start_delay_s: float) -> tuple[BoilerThermalModel, pd.Data
                     "T_bottom": T,
                     "T_ambient": T_AMBIENT_C,
                     "boiler_on": on,
+                    "state": HeatPumpStates().dhw if on else state_before,
                     # The heat that really went in, as the calorimetry measures it.
                     "q_in_override_w": (
                         model.q_in_nominal_w * heating_fraction if on else np.nan
@@ -1394,6 +1429,24 @@ def test_planner_run_errors_show_a_tank_that_warms_later_than_planned():
 
     assert (first_step_errors > 1.0).all()
     assert (run_end_errors > 1.0).all()
+
+
+def test_planner_run_errors_ramp_only_a_run_the_compressor_starts_for():
+    """As the plan: a run the zone hands over is at speed, one from off rises
+    to its heat over the ramp - here the tank heats at full rate from the
+    first minute, so only the hand-over replays it."""
+
+    errors = {}
+
+    for state in (HeatPumpStates().heating, HeatPumpStates().off):
+        model, df = _single_node_runs(start_delay_s=0.0, state_before=state)
+        model.q_in_ramp_seconds = 600.0
+        identifier = BoilerThermalIdentifier()
+        identifier.model = model
+        errors[state] = identifier._planner_run_errors(df)[1]
+
+    assert errors[HeatPumpStates().heating] == pytest.approx(0.0, abs=1e-9)
+    assert (errors[HeatPumpStates().off] < -0.5).all()
 
 
 def _ramp_frame(
