@@ -64,8 +64,9 @@ rest_command:
 
 ### 2. Open-Meteo Forecast (REST Sensor)
 
-This sensor fetches 15-minute interval weather metrics (irradiance, temperature, wind,
-and clouds) from the Open-Meteo API.
+This sensor fetches 15-minute interval weather metrics (irradiance, temperature,
+humidity
+and wind) from the Open-Meteo API.
 
 ```yaml
 rest:
@@ -75,20 +76,13 @@ rest:
       &tilt=YOUR_TILT\
       &azimuth=YOUR_AZIMUTH\
       &minutely_15=\
-        is_day,\
         temperature_2m,\
         relative_humidity_2m,\
         dew_point_2m,\
         global_tilted_irradiance,\
         direct_radiation,\
-        direct_normal_irradiance,\
         diffuse_radiation,\
-        precipitation,\
-        wind_speed_10m,\
-        wind_direction_10m,\
-        cloud_cover_low,\
-        cloud_cover_mid,\
-        cloud_cover_high\
+        wind_speed_10m\
       &forecast_days=2\
       &timezone=UTC"
     scan_interval: 1800
@@ -100,20 +94,13 @@ rest:
         json_attributes_path: "$.minutely_15"
         json_attributes:
           - time
-          - is_day
           - temperature_2m
           - relative_humidity_2m
           - dew_point_2m
           - global_tilted_irradiance
           - direct_radiation
-          - direct_normal_irradiance
           - diffuse_radiation
-          - precipitation
           - wind_speed_10m
-          - wind_direction_10m
-          - cloud_cover_low
-          - cloud_cover_mid
-          - cloud_cover_high
 ```
 
 ### 3. Solcast PV Forecast (Template Sensor)
@@ -252,6 +239,7 @@ actions:
             "return_temperature": "sensor.ecodan_heatpump_ca09ec_retour_temp",
             "outdoor_temperature": "sensor.ecodan_heatpump_ca09ec_buiten_temp",
             "flow_setpoint": "sensor.ecodan_heatpump_ca09ec_zone_1_flow_setpoint_waarde",
+            "coil_temperature": "sensor.ecodan_heatpump_ca09ec_buitenunit_vloeistofleiding_1",
             "flow": "sensor.ecodan_heatpump_ca09ec_flow_waarde",
             "compressor_frequency": "sensor.ecodan_heatpump_compressor_frequentie",
             "booster": "binary_sensor.ecodan_heatpump_ca09ec_status_booster_heater", 
@@ -286,7 +274,7 @@ actions:
             "target_temperature": {
               "heating": [
                 ["17:00", 20.0, 0.5, 0.5],
-                ["22:00", 19.0, 0.5, 1.0]
+                ["22:00", 19.0, 0.5, 1.5]
               ],
               "cooling": [
                 ["00:00", 24.0, 2.0, 1.0]
@@ -413,6 +401,7 @@ Home Optimizer writes the following entities to Home Assistant:
 | `sensor.home_optimizer_zone_rest_setpoint`                | Other rooms' thermostats' setpoint (°C)                                                    |
 | `sensor.home_optimizer_zone_supply`                       | Supply setpoint (°C) while a zone run is under way (`unknown` otherwise)                   |
 | `sensor.home_optimizer_zone_bias`                         | Auto-adaptive setpoint bias (°C) for the heat pump, only with `heat_pump.auto_adaptive` on |
+| `sensor.home_optimizer_defrosts_{today,tomorrow}`         | Defrosts of the day, a whole count: today measured since midnight plus those the plan expects, tomorrow expected; attributes `measured` and `planned` (the two parts, whole), `frost_hours` (hours the coil is expected to frost), `frost_percentage` (that share of the planned running time) and `defrost_heat_kwh` (heat the defrosts take back) |
 | `sensor.home_optimizer_cost_{today,tomorrow}`             | Electricity cost of the day (EUR)                                                          |
 | `sensor.home_optimizer_heat_pump_energy_{today,tomorrow}` | Heat pump electricity of the day (kWh)                                                     |
 | `sensor.home_optimizer_baseload_energy_{today,tomorrow}`  | Electricity of the rest of the house of the day (kWh)                                      |

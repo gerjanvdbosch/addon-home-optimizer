@@ -44,7 +44,7 @@ def resolve_attributes(
     lacks it - so a newly configured attribute (say Open-Meteo's dew point)
     does not break every model until its first publication."""
 
-    attributes = dict(definition.sensor.attributes.items())
+    attributes = dict(definition.sensor.attributes)
     sensors = {}
 
     for name in definition.attributes:
@@ -196,7 +196,7 @@ class InfluxLoader(DataLoader):
         if isinstance(definition, TimeSeriesDefinition):
             return [definition.sensor]
 
-        attributes = dict(definition.sensor.attributes.items())
+        attributes = dict(definition.sensor.attributes)
 
         return [
             SensorReference(entity_id=definition.sensor.entity_id, attribute=attribute)

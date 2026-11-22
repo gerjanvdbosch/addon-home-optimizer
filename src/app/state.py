@@ -483,7 +483,6 @@ class StateManager:
         power_w: Sequence[float] = (),
         on: Sequence[int] = (),
         thermal_mass: Sequence[float] = (),
-        rest: Sequence[float] = (),
     ) -> None:
         """The zone's part of the plan, not acted on yet. Its heat and power go
         into the heat pump's plan beside the tank's (see update_schedule, which
@@ -507,10 +506,6 @@ class StateManager:
         state.schedule.building.temperatures = [
             SeriesPoint(time=t, value=float(value))
             for t, value in zip(times, temperatures, strict=False)
-        ]
-        state.schedule.building.rest_temperatures = [
-            SeriesPoint(time=t, value=float(value))
-            for t, value in zip(times, rest, strict=False)
         ]
         # NaN where the floor is not run; left out, so no line is drawn there.
         state.schedule.building.supply = [
@@ -547,6 +542,10 @@ class StateManager:
         if existing is not None:
             state.predictions = existing.predictions
             state.schedule = existing.schedule
+            # The plan a failed solve falls back on (see
+            # Optimization.previous_plan): dropped here, every state update
+            # between two solves left none.
+            state.plan = existing.plan
             # Measured, but by the optimization job, which averages the rooms
             # as the building model does (see update_zone).
             state.measurements.building.zone_temperature = (
@@ -619,7 +618,7 @@ class StateManager:
 
         for forecast_source in ["solcast", "open_meteo"]:
             source_obj = getattr(state.forecast, forecast_source)
-            for attr, _ in source_obj.items():
+            for attr in type(source_obj).model_fields:
                 setattr(source_obj, attr, self._parse_series(df, attr))
 
         if config is not None:

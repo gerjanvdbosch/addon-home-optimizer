@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from app.state import StateManager
+from domain import ecodan
 from domain.config import BoilerConfig, Config, HeatPumpStates, Price, Tariff
 from domain.jobs import OptimizeConfig
 from domain.models import BoilerThermalModel, FloorCircuitModel, HeatPumpCOPModel
@@ -32,7 +33,6 @@ from domain.state import (
     ZoneHabit,
 )
 from domain.time import local_day_start, to_local_time
-from features import ecodan
 from features.baseload import BaseloadForecaster
 from features.boiler import BoilerThermalIdentifier
 from features.building import BuildingThermalIdentifier
@@ -75,7 +75,7 @@ class Optimization:
     ZONE_STATUS_ENTITY = "binary_sensor.home_optimizer_zone_status"
     ZONE_START_ENTITY = "sensor.home_optimizer_zone_start"
     ZONE_SUPPLY_ENTITY = "sensor.home_optimizer_zone_supply"
-    # The auto-adaptive setpoint bias for the run (see features.ecodan), only with
+    # The auto-adaptive setpoint bias for the run (see domain.ecodan), only with
     # HeatPumpConfig.auto_adaptive on.
     ZONE_BIAS_ENTITY = "sensor.home_optimizer_zone_bias"
     ZONE_SETPOINT_ENTITY = "sensor.home_optimizer_zone_setpoint"
@@ -85,6 +85,10 @@ class Optimization:
     # Today's and tomorrow's cost, heat pump, baseload and grid, measured up to now
     # and planned on (see publish_day): kind, then today or tomorrow.
     DAY_ENTITY = "sensor.home_optimizer_{}_{}"
+    # Today's and tomorrow's defrosts, measured up to now and expected on, with
+    # the hours the coil is expected to frost and the heat the defrosts take
+    # back (see publish_defrosts).
+    DEFROSTS_ENTITY = "sensor.home_optimizer_defrosts_{}"
     # Whether the plan in force was solved now, and when it was (see
     # publish_status).
     STATUS_ENTITY = "sensor.home_optimizer_status"
@@ -523,23 +527,17 @@ class Optimization:
         try:
             result = optimizer.solve(planned)
 
-            # Held to its least, a steered run that still leaves the comfort
-            # band - started late, by hand or a forecast too warm - may heat
-            # harder: only then, and the bias follows that plan (user, 12 Nov
-            # 2026). The band's slack measures only what more heat could
-            # change.
-            if (
-                zone is not None
-                and planned.zone_auto_adaptive
-                and result.zone_below_band_k > ZONE_BOUND_MARGIN_K
-            ):
-                logger.warning(
-                    "Zone %.2f K below its band at the least heat: planned again "
-                    "above it",
+            # A steered run heats at its least, more only into the sun - also
+            # where that leaves the comfort band (started late, by hand or a
+            # forecast too warm): the plan starts earlier or runs longer, not
+            # harder (user, 24 Nov 2026). Heating harder for the band, the
+            # controller's next step up in the cold was its cold-widened least
+            # rise, 1.6 kW more at 2 degC, for a shortfall of 0.01 K.
+            if zone is not None and result.zone_below_band_k > ZONE_BOUND_MARGIN_K:
+                logger.info(
+                    "Zone %.2f K below its band at the least heat",
                     result.zone_below_band_k,
                 )
-                planned = dataclasses.replace(planned, zone_above_least=True)
-                result = optimizer.solve(planned)
         except Exception as error:
             reason = self.failure_reason(error)
             previous = self.previous_plan(state.plan, forecast_times)
@@ -561,11 +559,21 @@ class Optimization:
                     result = optimizer.solve(planned)
                 except Exception:
                     self.publish_status(
-                        "no_plan", None, reason, config.heat_pump.states
+                        "no_plan",
+                        None,
+                        reason,
+                        config.heat_pump.states,
+                        self.state_manager.cooling(state, config),
                     )
                     raise
             else:
-                self.publish_status("no_plan", None, reason, config.heat_pump.states)
+                self.publish_status(
+                    "no_plan",
+                    None,
+                    reason,
+                    config.heat_pump.states,
+                    self.state_manager.cooling(state, config),
+                )
                 raise
 
         # Only a whole plan: one of the hot water alone would, followed, leave
@@ -669,7 +677,6 @@ class Optimization:
             power_w=result.space_electrical_w,
             on=result.space_schedule,
             thermal_mass=result.zone_mass_temperatures,
-            rest=result.zone_rest_temperatures,
         )
         self.publish_zone(
             result,
@@ -682,9 +689,16 @@ class Optimization:
             optimizer.floor_circuit_model,
             optimizer.space_cop_model,
         )
-        self.publish_status(status, plan_time, reason, config.heat_pump.states)
+        self.publish_status(
+            status,
+            plan_time,
+            reason,
+            config.heat_pump.states,
+            self.state_manager.cooling(state, config),
+        )
         # Last, so it reads after what was published: the day's sensors, then
         # its tables (see log_day_costs).
+        self.publish_defrosts(state, planned, result, optimizer, forecast_times, now)
         self.log_day_costs(
             config, state, planned, result, optimizer, forecast_times, now
         )
@@ -764,6 +778,7 @@ class Optimization:
         plan_time: datetime | None,
         reason: str | None,
         heat_pump_states: HeatPumpStates,
+        cooling: bool,
     ) -> None:
         """Whether the plan in force was solved now ('OK'), is a previous one
         followed ('previous_plan'), the hot water's alone ('dhw_only'),
@@ -772,7 +787,10 @@ class Optimization:
         job that never gets this far leaves it to grow too.
 
         With it the heat pump state's label per mode, so the blueprint
-        follows the config rather than its own copy."""
+        follows the config rather than its own copy, and the mode the heat
+        pump is set to ('heating' or 'cooling', see HeatPumpConfig.mode):
+        cooling, its controller follows its setpoint and the blueprint sets
+        no least bias below the room."""
 
         self.home_assistant.set_state(
             self.STATUS_ENTITY,
@@ -782,6 +800,7 @@ class Optimization:
                 "plan_time": plan_time.isoformat() if plan_time else None,
                 "reason": reason,
                 "heat_pump_states": heat_pump_states.model_dump(),
+                "mode": "cooling" if cooling else "heating",
             },
         )
 
@@ -1418,6 +1437,127 @@ class Optimization:
                     f"measured_{suffix}": total(columns, measured),
                     f"planned_{suffix}": total(columns, planned),
                     **parts,
+                },
+            )
+
+    @staticmethod
+    def planned_defrosts(
+        result: MPCResult,
+        data: MPCInput,
+        times: list[datetime],
+        optimizer: MPCOptimizer,
+    ) -> pd.DataFrame:
+        """The plan per step from now: the defrosts its runs are expected to
+        take, the hours their coil is expected to frost, the heat (kWh) the
+        defrosts take back from the water and the hours they run - each mode
+        at its own model's rate and frost share at the step's forecast
+        outdoor temperature (see
+        HeatPumpCOPModel.defrost_rate_per_h), split between the tank and the
+        zone by their draw as planned_energy splits it. Cooling's coil is the
+        condenser: none. Past a run's start-up, as the rate is read: a defrost
+        within a cold start's first quarter hour (real data, Aug-Nov 2026:
+        ~10-15% of all, most in mild weather at hot water's starts) is not in
+        it."""
+
+        step_hours = optimizer.config.step_hours
+        steps = len(result.schedule)
+        outdoor = data.outdoor_temperature_forecast
+        tank_w = np.abs(np.array(result.electrical_power_w, dtype=float))
+        zone_w = np.abs(
+            np.array(result.space_electrical_w or (0.0,) * steps, dtype=float)
+        )
+        rows = []
+
+        for k in range(steps):
+            hours = (
+                data.first_step_hours
+                if k == 0 and data.first_step_hours
+                else step_hours
+            )
+            parts = (
+                (optimizer.cop_model, tank_w[k] if result.schedule[k] else 0.0),
+                (
+                    None if data.zone_cooling else optimizer.space_cop_model,
+                    zone_w[k]
+                    if result.space_schedule and result.space_schedule[k]
+                    else 0.0,
+                ),
+            )
+            drawn = sum(w for _, w in parts)
+            defrosts = frost_hours = heat_kwh = running_hours = 0.0
+
+            for model, w in parts:
+                if model is None or not w or not outdoor:
+                    continue
+
+                running_h = hours * w / drawn
+                running_hours += running_h
+                count = running_h * model.defrost_rate_per_h(outdoor[k])
+                defrosts += count
+                frost_hours += running_h * float(model.frost_share(outdoor[k]))
+                heat_kwh += count * model.defrost_heat_j / 3.6e6
+
+            rows.append((times[k], defrosts, frost_hours, heat_kwh, running_hours))
+
+        return pd.DataFrame(
+            rows,
+            columns=[
+                "time",
+                "defrosts",
+                "frost_hours",
+                "defrost_heat_kwh",
+                "running_hours",
+            ],
+        )
+
+    def publish_defrosts(
+        self,
+        state: State,
+        data: MPCInput,
+        result: MPCResult,
+        optimizer: MPCOptimizer,
+        times: list[datetime],
+        now: datetime,
+    ) -> None:
+        """Today's and tomorrow's defrosts as two sensors: today those
+        measured since midnight and those the plan expects on, tomorrow the
+        plan's, as whole counts; with the two parts, the hours the coil is
+        expected to frost and the heat the defrosts take back as attributes
+        (see planned_defrosts)."""
+
+        planned = self.planned_defrosts(result, data, times, optimizer)
+        today = to_local_time(now).date()
+        measured = sum(
+            1
+            for point in state.measurements.heat_pump.defrost
+            if point.value and local_day_start(now) <= point.time <= now
+        )
+
+        for days, name in ((0, "today"), (1, "tomorrow")):
+            date = today + timedelta(days=days)
+            day = planned[[to_local_time(t).date() == date for t in planned["time"]]]
+            measured_day = measured if days == 0 else 0
+            # Whole counts, a defrost comes whole: the two parts add up to it.
+            planned_day = round(float(day["defrosts"].sum()))
+            self.home_assistant.set_state(
+                self.DEFROSTS_ENTITY.format(name),
+                f"{measured_day + planned_day}",
+                {
+                    "friendly_name": f"Home Optimizer defrosts {name}",
+                    "state_class": "measurement",
+                    "measured": measured_day,
+                    "planned": planned_day,
+                    "frost_hours": round(float(day["frost_hours"].sum()), 2),
+                    # Of the planned running time: how hard the coil frosts,
+                    # whatever the runs' length.
+                    "frost_percentage": round(
+                        100.0
+                        * float(day["frost_hours"].sum())
+                        / float(day["running_hours"].sum())
+                    )
+                    if day["running_hours"].sum() > 0
+                    else 0,
+                    "defrost_heat_kwh": round(float(day["defrost_heat_kwh"].sum()), 2),
                 },
             )
 
@@ -2469,8 +2609,10 @@ class Optimization:
         min_supply_c: float = 0.0,
         max_heat_w: float = math.inf,
         overshoot: tuple[float, float] = ecodan.NO_OVERSHOOT,
-    ) -> tuple[float, str]:
-        """The bias to publish now, and why (for the log): for a heating run
+    ) -> tuple[float, float | None, str]:
+        """The bias to publish now, how far (K) it lies above the least where
+        it asks for more (None where not), and why (for the log): for a
+        heating run
         under way or handed over (step k its first), the bias at which the
         controller asks for its least, or for the heat the measured solar
         surplus buys where that is more; outside one, or without the
@@ -2494,7 +2636,7 @@ class Optimization:
         measured = state.measurements.heat_pump
 
         if data.zone_cooling:
-            return 0.0, " | cooling, thermostat follows its setpoint"
+            return 0.0, None, " | cooling, thermostat follows its setpoint"
 
         setpoint_c = run_setpoint_c if on and since is None else None
 
@@ -2502,9 +2644,20 @@ class Optimization:
             setpoint_c = building.setpoint[-1].value
 
         if setpoint_c is None or not building.zone_temperature:
-            return 0.0, " | no room temperature or setpoint"
+            return 0.0, None, " | no room temperature or setpoint"
 
-        room_c = building.zone_temperature[-1].value
+        # The room as the controller has it: the thermostat's last report, its
+        # feedback number set within a second of each (24 Nov 2026). Not the
+        # quarter hour's mean the plan measures by: in a falling room that is
+        # above the last report, and a target a step below it at or above the
+        # controller's room - in the cold the widened least rise, 1.3 K more
+        # at 2 degC.
+        reported_c = self._latest(config.building.thermostat.temperature, now)
+        room_c = (
+            reported_c
+            if reported_c is not None
+            else building.zone_temperature[-1].value
+        )
         # Outside a run, or within one without the readings, the least, at
         # most 0. Not 0 with the setpoint above the room - still the run's,
         # left to it the controller heats on hard until the thermostat is
@@ -2512,14 +2665,11 @@ class Optimization:
         # 20.5, supply 28 -> 30.8 degC). Never above 0: at or below the room
         # the setpoint alone asks for the least, and a positive bias would add
         # to a thermostat raised by hand.
-        least_k = min(ecodan.least_bias_k(room_c, setpoint_c), 0.0)
+        least_k = ecodan.least_bias_k(room_c, setpoint_c)
         readings = f"room {room_c:.1f}, setpoint {setpoint_c:.1f}"
-        least = (
-            " = minimum" if least_k == ecodan.least_bias_k(room_c, setpoint_c) else ""
-        )
 
         if not on or not result.space_heat_w:
-            return least_k, f"{least} | no heating run | {readings}"
+            return least_k, None, f" = minimum | no heating run | {readings}"
 
         step = timedelta(hours=MPCConfig().step_hours)
 
@@ -2538,7 +2688,11 @@ class Optimization:
         outdoor_c = self._latest(outdoor, now)
 
         if not (flow_lpm and outdoor_c is not None and data.zone_maximum_temperature):
-            return least_k, f"{least} | no flow or outdoor reading | {readings}"
+            return (
+                least_k,
+                None,
+                f" = minimum | no flow or outdoor reading | {readings}",
+            )
 
         readings += f", flow {flow_lpm:.0f} L/min, outdoor {outdoor_c:.1f} °C"
 
@@ -2572,10 +2726,9 @@ class Optimization:
         if cop:
             readings += f", COP {cop:.1f}"
 
-        # The sun's heat rounded down - no more than the surplus buys, nor
-        # past the floor's most - the plan's (the band fallback) up: at least
-        # the heat the band needs.
-        def bias_k(heat_w: float, round_up: bool = False) -> float:
+        # The sun's heat rounded down: no more than the surplus buys, nor past
+        # the floor's most.
+        def bias_k(heat_w: float) -> float:
             return ecodan.setpoint_bias_k(
                 heat_w=heat_w,
                 flow_lpm=flow_lpm,
@@ -2584,7 +2737,7 @@ class Optimization:
                 setpoint_c=setpoint_c,
                 maximum_c=data.zone_maximum_temperature[k],
                 least_heat_w=least_heat_w,
-                round_up=round_up,
+                round_up=False,
                 overshoot=overshoot,
             )
 
@@ -2624,36 +2777,29 @@ class Optimization:
         if sun_w != held_w:
             self.state_manager.update_sun_heat(SeriesPoint(time=now, value=sun_w))
 
-        plan_w = result.space_heat_w[k]
-        plan = f"plan {kw(plan_w)}"
-        # The fallback's plan heats above the least where the band needs it
-        # (see MPCInput.zone_above_least): followed, the sun's on top.
-        by_plan = data.zone_above_least and plan_w > sun_w
-        asked_w = plan_w if by_plan else sun_w
-
-        if by_plan:
-            why = f"band fallback, {why}"
+        plan = f"plan {kw(result.space_heat_w[k])}"
 
         # Past the band's maximum the target falls below the room, which
         # asks for no less than the least.
-        bias = max(
-            bias_k(asked_w, round_up=by_plan),
-            ecodan.least_bias_k(room_c, setpoint_c),
-        )
+        bias = max(bias_k(sun_w), least_k)
 
         # At the least bias the controller gives the base rise, or the
         # compressor's lowest speed or its supply floor where that is more
         # (see ecodan.setpoint_bias_k).
-        if bias == ecodan.least_bias_k(room_c, setpoint_c):
+        if bias == least_k:
             given_w = max(
                 ecodan.rise_heat_w(ecodan.MIN_RISE_K, flow_lpm, overshoot),
                 least_heat_w,
             )
             asked = f"minimum (~{kw(given_w)})"
         else:
-            asked = f"{'plan' if by_plan else 'sun'} {kw(asked_w)}"
+            asked = f"sun {kw(sun_w)}"
 
-        return bias, f" = {asked} | {why} | {plan} | {readings}"
+        return (
+            bias,
+            None if bias == least_k else round(bias - least_k, 1),
+            f" = {asked} | {why} | {plan} | {readings}",
+        )
 
     def publish_zone(
         self,
@@ -2688,6 +2834,7 @@ class Optimization:
         rest_c = config.building.rest_idle_temperature
         published = None
         bias: float | None = None
+        raise_bias: float | None = None
         bias_reason = " | zone not planned"
 
         if data is not None and result.space_schedule:
@@ -2789,7 +2936,7 @@ class Optimization:
                 room = f"{within(round(band[0] / step, 6)) * step:.1f}"
 
             if config.heat_pump.auto_adaptive:
-                bias, bias_reason = self._zone_bias(
+                bias, raise_bias, bias_reason = self._zone_bias(
                     config,
                     data,
                     result,
@@ -2800,7 +2947,7 @@ class Optimization:
                     now,
                     float(room) if room != "unknown" else None,
                     # The compressor's least heat into the floor this step, as
-                    # the plan has it (see features.ecodan.setpoint_bias_k), the
+                    # the plan has it (see domain.ecodan.setpoint_bias_k), the
                     # controller's least supply, and the most heat the floor's
                     # runs have moved.
                     *(
@@ -2907,6 +3054,14 @@ class Optimization:
                 {
                     "friendly_name": "Home Optimizer zone bias",
                     "unit_of_measurement": "°C",
+                    # How far (K) the bias lies above the least where it asks
+                    # for more - the sun's heat now, whatever else may later -
+                    # for a writer that sets the least itself on each of the
+                    # thermostat's reports and adds this (None: the least).
+                    # Above the least, not as a bias: the controller's heat
+                    # follows the target's distance from the room, which the
+                    # least moves with between the add-on's 5-minute plans.
+                    "raise_bias": raise_bias,
                 },
             )
             # After the sensors, before the plan's runs (see log_day_costs).

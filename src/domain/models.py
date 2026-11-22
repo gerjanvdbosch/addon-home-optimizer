@@ -644,6 +644,52 @@ class HeatPumpCOPModel:
     # (real data, 5 defrosts Oct 2026: 6.6 min). None until runs have shown
     # it: from the start of the rise.
     defrost_power_offset_seconds: float | None = None
+    # How often a running compressor defrosts its outdoor coil (per hour of
+    # running past its start-up): at most once per the controller's defrost
+    # interval (max_rate, 1/h), where the air is cold enough that the coil
+    # frosts throughout, falling off as it warms past the outdoor temperature
+    # at which it does so half the time (half_outdoor_c, degC) over a spread
+    # (width_k, K) - rate = max / (1 + exp((T - half) / width)); with the heat
+    # each defrost costs the water against the run's steady heat (J): the
+    # cycle reversed takes heat back from the water, and the compressor rises
+    # again after (see HeatPumpCOPIdentifier._defrost). Mitsubishi defrosts
+    # once the coil is cold and the compressor has run a set time since the
+    # last (40 min and up on its split units; the Ecodan's is not published):
+    # real data, Oct-Nov 2026, a defrost every 34-42 running minutes from -4
+    # to +1 degC whatever the speed, 1.0-1.7 per running hour below 3 degC,
+    # 0.3 at 3-4, under 0.2 above. Defrosts in a run's start-up are a
+    # start's, not left in. 0.0 until calibrated, and for cooling: its
+    # outdoor coil is the condenser.
+    defrost_max_rate_per_h: float = 0.0
+    defrost_half_outdoor_c: float = 0.0
+    defrost_width_k: float = 1.0
+    defrost_heat_j: float = 0.0
+    # Where the coil's own temperature is measured: the coil temperature
+    # (degC) at and below which it frosts - the warmest it read the minute
+    # before any defrost, so no defrost comes from a clear coil (real data,
+    # Aug-Nov 2026: -2 degC, read on the liquid pipe, colder than the fins it
+    # feeds) - and the share of a run's time past its start-up and outside
+    # the defrosts' spans that it does (frost_shares, 0-1) at these forecast
+    # outdoor temperatures (degC, rising), interpolated between and held
+    # beyond: measured, never rising as the air warms. The share replaces the
+    # line above: the defrost rate is defrost_max_rate_per_h times it. Against
+    # the forecast, which is what the plan has: its error against the air at
+    # the coil is in the share. Real data: ~1.0 below 2 degC, 0.45 at 2-4,
+    # 0.15 at 4-8 - and the defrosts ~1.4 per frosted running hour in every
+    # band. None and () without the coil's temperature.
+    frost_coil_c: float | None = None
+    frost_share_outdoor_c: tuple[float, ...] = ()
+    frost_shares: tuple[float, ...] = ()
+    # How much wider the outdoor coil's approach runs while it frosts (K), in
+    # proportion to the share of its running time it does (frost_share): frost
+    # and the meltwater a defrost leaves on the fins, freezing again at once,
+    # insulate them and choke the air through them. Real data, Nov 2026,
+    # readings outside defrosts and their recovery: at the same outdoor
+    # temperature the COP ~12% under a clear coil's where the coil read at or
+    # below the frost point, at 0 degC as at 6, and no further fall between
+    # two defrosts. Fitted after the rest (see HeatPumpCOPIdentifier.
+    # _fit_frost_approach); 0.0 without, and for cooling.
+    frost_approach_k: float = 0.0
     # The heat (J) a heating run handed over by hot water gets beyond the
     # compressor's own in its first planning step: the water in the heat
     # pump and the pipes it shares with the tank, at the tank's temperature as
@@ -670,6 +716,18 @@ class HeatPumpCOPModel:
     # moves a fixed volume per turn, of a vapour denser in warmer air. Empty
     # until calibrated, and for the other modes.
     speed_heat_w: tuple[float, ...] = ()
+    # The share of that heat a frosting coil loses (0-1), in proportion to the
+    # share of the time it frosts (frost_share): frost lowers the evaporating
+    # temperature (see frost_approach_k), so the vapour the compressor draws
+    # is thinner and it moves less of it per turn - for a fixed drop the same
+    # ratio whatever the air, as the vapour's density falls about
+    # exponentially with its temperature. The line above holds for a clear
+    # coil. Real data, Aug-Nov 2026, 0-8 degC at equal speed: 17.5% (2.1% per
+    # K of the 9 K frost approach, against 1.7% per K the line itself falls
+    # with the air at 35 Hz); the line fitted on both, the heat came out 6%
+    # low for a clear coil and 8% high for a frosting one. 0.0 without the
+    # coil's temperature, and for the other modes.
+    frost_heat_loss: float = 0.0
     # The lowest speed (Hz) heating runs hold once past their start - where
     # the controller asks for its least - at the outdoor temperatures they
     # were seen at (degC, rising): the outdoor unit turns down less in colder
@@ -696,7 +754,7 @@ class HeatPumpCOPModel:
     # band at and above its setpoint, which a small rise asked overruns most
     # (real data, 20 Oct-16 Nov 2026: 0.47 K at a rise of 2.5 K asked, 0.35 at
     # 3, 0.09 at 3.5, none from 4). The heat the floor takes is the water's
-    # flow times the rise asked plus this (see features.ecodan.rise_heat_w).
+    # flow times the rise asked plus this (see domain.ecodan.rise_heat_w).
     # 0.0 until calibrated, without the flow setpoint, and for the other
     # modes: the supply at the setpoint.
     supply_overshoot_k: float = 0.0
@@ -705,7 +763,7 @@ class HeatPumpCOPModel:
     @property
     def supply_overshoot(self) -> tuple[float, float]:
         """(supply_overshoot_k, supply_overshoot_gone_rise_k), as
-        features.ecodan takes them."""
+        domain.ecodan takes them."""
 
         return self.supply_overshoot_k, self.supply_overshoot_gone_rise_k
 
@@ -718,6 +776,15 @@ class HeatPumpCOPModel:
 
         return c0 + c1 * speed_hz + c2 * T_outdoor + c3 * speed_hz * T_outdoor
 
+    def speed_heat_w_at(self, speed_hz, T_outdoor):
+        """The heat (W) a heating run moves at this compressor speed and
+        outdoor temperature, its coil frosting the share of the time it does
+        there (see frost_heat_loss). Scalars or arrays."""
+
+        return self.heat_at_speed_w(self.speed_heat_w, speed_hz, T_outdoor) * (
+            1.0 - self.frost_heat_loss * self.frost_share(T_outdoor)
+        )
+
     def held_heat_w(self, T_outdoor: float) -> float:
         """The heat (W) a heating run moves at the speed it holds at this
         outdoor temperature (see held_speed_hz); 0.0 until calibrated."""
@@ -727,7 +794,7 @@ class HeatPumpCOPModel:
 
         speed_hz = np.interp(T_outdoor, self.held_speed_outdoor_c, self.held_speed_hz)
 
-        return float(self.heat_at_speed_w(self.speed_heat_w, speed_hz, T_outdoor))
+        return float(self.speed_heat_w_at(speed_hz, T_outdoor))
 
     def start_excess_heat_w(
         self, T_outdoor: float, from_s: float, to_s: float
@@ -747,8 +814,11 @@ class HeatPumpCOPModel:
 
         share = (integral_s(to_s) - integral_s(from_s)) / (to_s - from_s)
         _, per_hz, _, per_hz_k = self.speed_heat_w
+        frosting = 1.0 - self.frost_heat_loss * self.frost_share(T_outdoor)
 
-        return float(self.start_excess_hz * share * (per_hz + per_hz_k * T_outdoor))
+        return float(
+            self.start_excess_hz * share * (per_hz + per_hz_k * T_outdoor) * frosting
+        )
 
     def cop(self, T_outdoor: float, T_supply: float, heat_w=None) -> float:
         """Carnot COP scaled by eta_carnot - see
@@ -768,6 +838,11 @@ class HeatPumpCOPModel:
         """
 
         delta_t_coil = self.delta_t_evap
+
+        if self.frost_approach_k and not self.cooling:
+            delta_t_coil = delta_t_coil + self.frost_approach_k * self.frost_share(
+                T_outdoor
+            )
 
         if heat_w is not None:
             delta_t_coil = delta_t_coil + self.approach_per_heat_k_per_w * (
@@ -826,6 +901,42 @@ class HeatPumpCOPModel:
             np.interp(T_outdoor, self.speed_outdoor_c, self.speed_hz)
             / self.reference_speed_hz
         )
+
+    def frost_share(self, outdoor_c):
+        """The share of its running time the outdoor coil frosts at this
+        outdoor temperature (0-1): measured where the coil's temperature is
+        (see frost_shares), else by defrost_max_rate_per_h's line; 0 without
+        either. Scalars or arrays."""
+
+        if self.frost_shares:
+            return np.interp(outdoor_c, self.frost_share_outdoor_c, self.frost_shares)
+
+        if not self.defrost_max_rate_per_h:
+            return 0.0 * outdoor_c
+
+        z = np.clip(
+            (outdoor_c - self.defrost_half_outdoor_c) / self.defrost_width_k,
+            -60.0,
+            60.0,
+        )
+
+        return 1.0 / (1.0 + np.exp(z))
+
+    def defrost_rate_per_h(self, outdoor_c: float) -> float:
+        """Defrosts per running hour at this outdoor temperature, see
+        defrost_max_rate_per_h."""
+
+        return float(self.defrost_max_rate_per_h * self.frost_share(outdoor_c))
+
+    def defrost_heat_w(self, outdoor_c: float | None) -> float:
+        """The heat a running compressor loses to defrosts at this outdoor
+        temperature, as a mean over its running time (W). 0 without a fit or
+        a temperature."""
+
+        if outdoor_c is None or not self.defrost_heat_j:
+            return 0.0
+
+        return self.defrost_rate_per_h(outdoor_c) * self.defrost_heat_j / 3600.0
 
     def heat_input_w(self, T_outdoor):
         """The heat a DHW run puts into the tank past its start-up (W), see

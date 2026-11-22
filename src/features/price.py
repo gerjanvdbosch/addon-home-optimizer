@@ -31,14 +31,13 @@ from domain.config import Config
 from domain.dataset import DatasetDefinition
 from domain.models import PriceModel
 from domain.sensors import SensorAttributesReference, SensorReference
-from domain.time import LOCAL_TIMEZONE
+from domain.time import LOCAL_TIMEZONE, QUARTERS_PER_DAY, quarter_of_day
 from features.dataset import DatasetBuilder
 from features.identifier import SystemIdentifier
 
 logger = logging.getLogger(__name__)
 
 STEP = pd.Timedelta(minutes=15)
-QUARTERS_PER_DAY = 96
 
 # A published price holds over its period: an hour on the day-ahead market
 # until October 2025, a quarter hour since. Solcast's p50 is the mean over its
@@ -74,9 +73,6 @@ RATED_M_PER_S = 12.0
 
 class PriceAttributes(BaseModel):
     price: str
-
-    def items(self):
-        return (("price", self.price),)
 
 
 def price_list(sensor: SensorReference) -> SensorAttributesReference[PriceAttributes]:
@@ -153,7 +149,7 @@ def _slots(times: pd.DatetimeIndex) -> tuple[np.ndarray, np.ndarray]:
 
     return (
         (local.day_of_week >= 5).astype(int),
-        np.asarray(local.hour * 4 + local.minute // 15),
+        quarter_of_day(local),
     )
 
 

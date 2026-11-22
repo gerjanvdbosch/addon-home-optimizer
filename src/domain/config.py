@@ -132,6 +132,12 @@ class HeatPumpConfig(BaseModel):
     # HeatPumpCOPModel.supply_overshoot_k); without it the plan takes the
     # supply at the setpoint.
     flow_setpoint: SensorReference | None = Field(default=None)
+    # Optional: the outdoor coil's temperature (on the Ecodan the outdoor
+    # unit's liquid pipe, the evaporator's inlet while heating). It tells when
+    # the coil frosts, which costs COP and brings the defrosts (see
+    # HeatPumpCOPModel.frost_coil_c); without it the frost share is read from
+    # the defrosts alone.
+    coil_temperature: SensorReference | None = Field(default=None)
     # The operating mode the heat pump is set to (on the Ecodan a select whose
     # options read "Verwarmen ..." or "Koelen ..."): a mode starting with
     # states.cooling plans the zone cooled rather than heated. Set by hand,
@@ -141,7 +147,7 @@ class HeatPumpConfig(BaseModel):
     # Steer the esphome-ecodan-hp auto-adaptive controller (underfloor S-curve,
     # Smart Boost off) through its setpoint bias: the plan's heat during a run
     # is published as the bias that makes the controller ask for it (see
-    # features.ecodan), on the thermostat's setpoint, which the controller
+    # domain.ecodan), on the thermostat's setpoint, which the controller
     # follows - and so a run's planned heat may rise. On only where something
     # writes that bias to the controller (the blueprint's bias input), or the
     # plan counts on heat no one asks for. Needs outdoor_temperature.
@@ -428,53 +434,21 @@ class SolcastAttributes(BaseModel):
     p50: str = Field(default="pv_estimate", description="50e percentile")
     p90: str = Field(default="pv_estimate90", description="90e percentile")
 
-    def items(self):
-        return (
-            ("p10", self.p10),
-            ("p50", self.p50),
-            ("p90", self.p90),
-        )
-
 
 class SolcastConfig(SensorAttributesReference[SolcastAttributes]): ...
 
 
 class OpenMeteoAttributes(BaseModel):
     temperature: str = Field(default="temperature_2m")
-    is_day: str = Field(default="is_day")
     global_tilted_irradiance: str = Field(default="global_tilted_irradiance")
     direct_radiation: str = Field(default="direct_radiation")
-    direct_normal_irradiance: str = Field(default="direct_normal_irradiance")
     diffuse_radiation: str = Field(default="diffuse_radiation")
-    cloud_cover_low: str = Field(default="cloud_cover_low")
-    cloud_cover_mid: str = Field(default="cloud_cover_mid")
-    cloud_cover_high: str = Field(default="cloud_cover_high")
-    wind_direction: str = Field(default="wind_direction_10m")
     wind_speed: str = Field(default="wind_speed_10m")
-    precipitation: str = Field(default="precipitation")
     # Outdoor humidity, which ventilation carries indoors (see
     # features.dew_point): the dew point itself, and the relative humidity it
     # is computed from where no dew point was stored yet.
     dew_point: str = Field(default="dew_point_2m")
     relative_humidity: str = Field(default="relative_humidity_2m")
-
-    def items(self):
-        return (
-            ("temperature", self.temperature),
-            ("is_day", self.is_day),
-            ("global_tilted_irradiance", self.global_tilted_irradiance),
-            ("direct_radiation", self.direct_radiation),
-            ("direct_normal_irradiance", self.direct_normal_irradiance),
-            ("diffuse_radiation", self.diffuse_radiation),
-            ("cloud_cover_low", self.cloud_cover_low),
-            ("cloud_cover_mid", self.cloud_cover_mid),
-            ("cloud_cover_high", self.cloud_cover_high),
-            ("wind_direction", self.wind_direction),
-            ("wind_speed", self.wind_speed),
-            ("precipitation", self.precipitation),
-            ("dew_point", self.dew_point),
-            ("relative_humidity", self.relative_humidity),
-        )
 
 
 class OpenMeteoConfig(SensorAttributesReference[OpenMeteoAttributes]): ...

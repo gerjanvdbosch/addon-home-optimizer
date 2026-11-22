@@ -12,7 +12,7 @@ import pytest
 from app.optimization import Optimization
 from app.state import StateManager
 from domain.config import BoilerConfig, HeatPumpStates, LegionellaConfig, PricesConfig
-from domain.models import BoilerThermalModel
+from domain.models import BoilerThermalModel, HeatPumpCOPModel
 from domain.mpc import MPCConfig, MPCInput, MPCResult
 from domain.sensors import SensorReference
 from domain.state import Plan, SeriesPoint, State, ZoneHabit
@@ -1196,11 +1196,12 @@ def _zone_bias(
     heating: bool = True,
     flow_lpm: float = 18.0,
     room_c: float = 19.5,
+    reported_c: float | None = None,
     outdoor_c: float | None = 8.0,
     return_c: float | None = None,
     min_supply_c: float = 0.0,
-    above_least: bool = False,
     max_heat_w: float = math.inf,
+    raises: list[float | None] | None = None,
 ) -> tuple[float, list[SeriesPoint]]:
     """The bias published, and the sun's heat stored. heat_w is the plan's
     at COP 5; surplus_w the best minute of the last 5 and the worst of the
@@ -1216,12 +1217,20 @@ def _zone_bias(
         models_path=Path("."),
         home_assistant=None,  # type: ignore[arg-type]
     )
-    optimization._latest = lambda reference, now: outdoor_c  # type: ignore[method-assign]
+    optimization._latest = lambda reference, now: {  # type: ignore[method-assign]
+        "outdoor": outdoor_c,
+        "thermostat": room_c if reported_c is None else reported_c,
+    }[reference.entity_id]
     optimization._surplus_w = lambda config, now: surplus_w  # type: ignore[method-assign]
     config = SimpleNamespace(
         heat_pump=SimpleNamespace(
             outdoor_temperature=SensorReference(entity_id="outdoor")
-        )
+        ),
+        building=SimpleNamespace(
+            thermostat=SimpleNamespace(
+                temperature=SensorReference(entity_id="thermostat")
+            )
+        ),
     )
     state = State()
     state.measurements.building.setpoint = [SeriesPoint(time=START, value=setpoint_c)]
@@ -1255,10 +1264,9 @@ def _zone_bias(
         current_temp_bottom=45.0,
         boiler_on_current=False,
         zone_maximum_temperature=(21.0,) * 4,
-        zone_above_least=above_least,
     )
     since = START - timedelta(hours=1) if heating else None
-    bias, _ = optimization._zone_bias(  # type: ignore[arg-type]
+    bias, raise_bias, _ = optimization._zone_bias(  # type: ignore[arg-type]
         config,
         data,
         result,
@@ -1271,6 +1279,12 @@ def _zone_bias(
         min_supply_c=min_supply_c,
         max_heat_w=max_heat_w,
     )
+    # The raise is how far the bias lies above the least where it asks for
+    # more, else none.
+    assert raise_bias is None or raise_bias > 0
+
+    if raises is not None:
+        raises.append(raise_bias)
 
     return bias, stored
 
@@ -1306,22 +1320,32 @@ def test_a_run_without_sun_heats_at_the_least_whatever_the_plan():
     assert unmetered == -0.6
 
 
-def test_in_the_band_fallback_the_bias_follows_the_plans_heat():
-    # Planned again above the least (MPCInput.zone_above_least): its 4.5 kW.
-    fallback, _ = _zone_bias(None, on=True, heat_w=4500.0, above_least=True)
-    assert fallback == 0.2
-
-    # The sun's heat where that is more, rounded down as the sun's is.
-    sunny, _ = _zone_bias(
-        None, on=True, heat_w=3000.0, above_least=True, surplus_w=(900.0, 900.0)
-    )
-    assert sunny == 0.1
-
-
 def test_the_least_follows_the_room_and_the_setpoint_at_once():
     warmer, _ = _zone_bias(None, on=True, room_c=19.7)
     raised, _ = _zone_bias(None, on=True, setpoint_c=20.5)
     assert (warmer, raised) == (-0.4, -1.1)
+
+
+def test_the_least_is_a_step_below_the_room_the_controller_has():
+    # The room falling: the quarter hour's mean 19.55, the thermostat's last
+    # report 19.42. A step below the mean (19.5) is above the controller's
+    # room; a step below the report (19.4) is not.
+    falling, _ = _zone_bias(None, on=True, room_c=19.55, reported_c=19.42)
+    assert 20.0 + falling < 19.42
+
+
+def test_the_raise_is_given_above_the_least():
+    """The sun's bias given as how far it lies above the least, so a writer
+    that moves the least with each of the room's reports keeps the target's
+    distance from the room - which sets the controller's heat - between the
+    add-on's plans: -0.6 K is the least at the room's 19.5 under 20."""
+
+    raises: list[float | None] = []
+    raised, _ = _zone_bias(None, on=True, surplus_w=(900.0, 900.0), raises=raises)
+    least, _ = _zone_bias(None, on=True, raises=raises)
+
+    assert least == -0.6
+    assert raises == [pytest.approx(raised - least), None]
 
 
 def test_the_sun_raises_the_heat_once_its_surplus_held_ten_minutes():
@@ -1408,10 +1432,10 @@ def test_the_zone_bias_takes_the_runs_setpoint_until_the_heat_pump_heats():
     )
     assert starting == -0.6
 
-    # Heating: the thermostat's own setpoint, whoever set it - the least a
-    # step below the room past the number's limit.
+    # Heating: the thermostat's own setpoint, whoever set it - already below
+    # the room, so the least at 0, as the user's template has it.
     heating, _ = _zone_bias(None, on=True, setpoint_c=15.0, run_setpoint_c=20.0)
-    assert heating == 2.5
+    assert heating == 0.0
 
 
 def test_the_zone_bias_takes_the_floors_flow_until_the_run_has_settled():
@@ -1726,6 +1750,12 @@ def test_a_failed_plan_follows_the_previous_one_from_this_quarter_hour():
     assert plan is not None
     assert plan.result.zone_floor_flow_lpm == (18.0, 18.0, None, 17.0)
     assert math.isnan(plan.result.space_supply_c[2])
+    # The NaN stored as null, as pydantic writes it in some versions.
+    saved = state.model_dump(mode="json")
+    saved["plan"]["result"]["space_supply_c"][2] = None
+    plan = State.model_validate(saved).plan
+    assert plan is not None
+    assert math.isnan(plan.result.space_supply_c[2])
 
     # Two quarter hours on, over a horizon a quarter hour longer.
     times = [TIMES[2] + timedelta(minutes=15 * i) for i in range(3)]
@@ -1778,7 +1808,9 @@ def test_the_status_says_which_plan_is_in_force_and_why_the_last_failed():
         "ValueError: no forecast"
     )
 
-    optimization.publish_status("previous_plan", START, "infeasible", HeatPumpStates())
+    optimization.publish_status(
+        "previous_plan", START, "infeasible", HeatPumpStates(), cooling=False
+    )
     state, attributes = home_assistant.states[Optimization.STATUS_ENTITY]
 
     assert state == "previous_plan"
@@ -1787,7 +1819,88 @@ def test_the_status_says_which_plan_is_in_force_and_why_the_last_failed():
     # For the blueprint, which follows the config's heat pump state labels.
     assert attributes["heat_pump_states"]["dhw"] == "SWW"
     assert attributes["heat_pump_states"]["off"] == "Uit"
+    # And the mode the heat pump is set to, for the blueprint's least bias.
+    assert attributes["mode"] == "heating"
 
-    optimization.publish_status("OK", START, None, HeatPumpStates())
+    optimization.publish_status("OK", START, None, HeatPumpStates(), cooling=True)
 
     assert home_assistant.states[Optimization.STATUS_ENTITY][1]["reason"] is None
+    assert home_assistant.states[Optimization.STATUS_ENTITY][1]["mode"] == "cooling"
+
+
+def test_the_days_defrosts_are_measured_and_expected():
+    """Today's defrosts: those measured since midnight and those the plan's
+    runs expect on, each mode at its own model at the step's outdoor
+    temperature; tomorrow's expected - with the hours the coil frosts and
+    the heat the defrosts take back."""
+
+    frosting = HeatPumpCOPModel(
+        0.45,
+        5.0,
+        4.0,
+        defrost_max_rate_per_h=1.2,
+        frost_share_outdoor_c=(0.0, 4.0),
+        frost_shares=(1.0, 0.0),
+        defrost_heat_j=1.8e6,
+    )
+    times = [START + timedelta(hours=h) for h in (0, 1, 24)]
+    result = SimpleNamespace(
+        schedule=(1, 0, 0),
+        space_schedule=(0, 1, 1),
+        electrical_power_w=(2000.0, 0.0, 0.0),
+        space_electrical_w=(0.0, 1000.0, 1000.0),
+    )
+    data = SimpleNamespace(
+        outdoor_temperature_forecast=(0.0, 2.0, 8.0),
+        first_step_hours=None,
+        zone_cooling=False,
+    )
+    optimizer = SimpleNamespace(
+        config=MPCConfig(), cop_model=frosting, space_cop_model=frosting
+    )
+    published = {}
+    optimization = Optimization(
+        loader=None,  # type: ignore[arg-type]
+        state_manager=None,  # type: ignore[arg-type]
+        config_repository=None,  # type: ignore[arg-type]
+        models_path=Path("."),
+        home_assistant=SimpleNamespace(  # type: ignore[arg-type]
+            set_state=lambda entity, state, attributes: published.update(
+                {entity: (state, attributes)}
+            )
+        ),
+    )
+    state = State()
+    state.measurements.heat_pump.defrost = [
+        SeriesPoint(time=START - timedelta(days=1), value=True),
+        SeriesPoint(time=START - timedelta(hours=2), value=True),
+        SeriesPoint(
+            time=START - timedelta(hours=2) + timedelta(minutes=4), value=False
+        ),
+        SeriesPoint(time=START - timedelta(hours=1), value=True),
+    ]
+
+    optimization.publish_defrosts(  # type: ignore[arg-type]
+        state, data, result, optimizer, times, START
+    )
+
+    # A quarter hour of the tank at 0 degC (1.2/h, frosting all of it) and
+    # one of the floor at 2 degC (half): 0.3 + 0.15; at 8 degC none.
+    expected = 0.25 * 1.2 + 0.25 * 0.6
+    state_, attributes = published[Optimization.DEFROSTS_ENTITY.format("today")]
+    measured = sum(
+        1
+        for p in state.measurements.heat_pump.defrost
+        if p.value and local_day_start(START) <= p.time <= START
+    )
+    assert attributes["measured"] == measured == 2
+    # Whole counts, the parts adding up to the day's.
+    assert attributes["planned"] == round(expected)
+    assert state_ == str(measured + round(expected))
+    assert attributes["frost_hours"] == pytest.approx(0.25 + 0.125, abs=0.01)
+    # 0.375 of the half hour's running: 75%.
+    assert attributes["frost_percentage"] == 75
+    assert attributes["defrost_heat_kwh"] == pytest.approx(expected * 0.5, abs=0.01)
+    state_, attributes = published[Optimization.DEFROSTS_ENTITY.format("tomorrow")]
+    assert (state_, attributes["measured"], attributes["planned"]) == ("0", 0, 0)
+    assert (attributes["frost_hours"], attributes["frost_percentage"]) == (0.0, 0)

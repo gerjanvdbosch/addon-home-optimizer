@@ -9,6 +9,7 @@ import pytest
 from pyomo.contrib.appsi.base import TerminationCondition
 from pyomo.contrib.appsi.solvers.highs import Highs
 
+from domain import ecodan
 from domain.dynamics import discretize_zoh
 from domain.models import (
     TANK_SENSOR_RESOLUTION_K,
@@ -633,28 +634,6 @@ def test_the_plan_is_solved_apart_from_its_warm_start(monkeypatch):
         assert warm_start is not plan
 
 
-def test_a_start_that_leaves_the_band_keeps_the_solver_searching():
-    """The solver's own search for plans is only switched off behind a start
-    near the optimum: a previous plan that leaves the zone's band - here one
-    that never heats it - is no such start, the plan itself is."""
-
-    optimizer = MPCOptimizer(THERMAL_MODEL, NO_EXPORT, building_model=BUILDING_MODEL)
-    data = _zone_input()
-    plan = tuple(optimizer.solve(data).space_schedule)
-    broken = {}
-
-    for name, previous in (("idle", (0,) * len(plan)), ("plan", plan)):
-        started = replace(data, previous_space_on=previous)
-        model = optimizer._build_model(started, optimizer._tank_setting(started))
-        solver = optimizer._solver()
-        solver.set_instance(model)
-        assert optimizer._warm_start(model, started, solver)
-        broken[name] = optimizer._breaks_promise(model)
-
-    assert any(plan)
-    assert broken == {"idle": True, "plan": False}
-
-
 def test_validate_input_rejects_mismatched_target_length():
     data = _make_input(target_temperature_top=(10.0, 10.0))  # wrong length
 
@@ -1243,6 +1222,29 @@ def test_the_compressor_never_pauses_for_a_single_quarter(pause, holds):
     assert (status == TerminationCondition.optimal) == holds, status
 
 
+@pytest.mark.parametrize(("pause", "holds"), [(1, False), (2, True)])
+def test_a_run_under_way_never_pauses_for_a_single_quarter(pause, holds):
+    """Stopped now, a run under way stays off as long as any other: off for
+    the rest of the quarter hour running and on again the next was a start
+    for nothing (24 Nov 2026, the new start's excess heat bought with it)."""
+
+    data = replace(_zone_input(), space_on_current=True, space_elapsed_hours=1.0)
+    model = MPCOptimizer(
+        THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL, building_model=BUILDING_MODEL
+    )._build_model(data)
+    runs = [0] * pause + [1] * 4
+
+    for k in model.K:
+        model.boiler_on[k].fix(0)
+        model.space_on[k].fix(runs[k] if k < len(runs) else 0)
+
+    solver = Highs()
+    solver.config.load_solution = False
+    status = solver.solve(model).termination_condition
+
+    assert (status == TerminationCondition.optimal) == holds, status
+
+
 def test_both_demands_are_served_in_one_compressor_start():
     """The point of counting compressor starts rather than boiler starts.
 
@@ -1355,27 +1357,36 @@ def test_heating_hands_the_compressor_from_the_zone_to_the_tank():
     """A heating run of the zone and the tank share one compressor run in
     either order: the zone first, then the tank, with no stop in between - a
     stop pays a start and brings up the same loop after it (real data, 11
-    Oct: tank, zone, a stop and then the tank again)."""
+    Oct: tank, zone, a stop and then the tank again). Not a run the tank
+    handed to the zone: hot water is finished in one block, never resumed
+    after the zone within the same run (real plan, 24 Nov 2026: hot water to
+    40 degC, the floor 45 minutes, hot water on to 48)."""
 
     target = [10.0] * len(SOLAR_FORECAST_W)
     target[16] = 45.0
-    result = MPCOptimizer(
+    optimizer = MPCOptimizer(
         THERMAL_MODEL,
         MPCConfig(),
         cop_model=COP_MODEL,
         building_model=BUILDING_MODEL,
-    ).solve(
-        _zone_input(
-            zone_target_temperature=(20.0,) * len(SOLAR_FORECAST_W),
-            target_temperature_top=tuple(target),
-            space_on_current=True,
-        )
     )
+    data = _zone_input(
+        zone_target_temperature=(20.0,) * len(SOLAR_FORECAST_W),
+        target_temperature_top=tuple(target),
+        space_on_current=True,
+        space_elapsed_hours=1.0,
+    )
+    result = optimizer.solve(data)
     zone = [k for k, on in enumerate(result.space_schedule) if on]
     tank = [k for k, on in enumerate(result.schedule) if on]
 
     assert zone and tank and min(zone) < min(tank)
     assert _compressor_starts(result) == 1, "the run under way stopped"
+
+    handed = optimizer.solve(replace(data, space_elapsed_hours=0.0))
+    tank = [k for k, on in enumerate(handed.schedule) if on]
+
+    assert tank and _compressor_starts(handed) == 2, "the tank took the run back"
 
 
 def test_the_tanks_start_up_follows_the_outdoor_temperature():
@@ -2067,9 +2078,11 @@ def test_a_floor_run_under_way_keeps_the_zone_its_minimum_runtime(caplog):
         floor_circuit_model=HEATING,
         space_cop_model=COP_MODEL,
     )
-    # Without a start on the zone - a run the tank handed over - it may hand
-    # back after a step; ten minutes into a run the zone started, not before
-    # the half hour is up.
+    # Without a start on the zone - a run the tank handed over - the zone
+    # may stop now, but the run has heated the tank (tank_in_run): the tank
+    # again only after the compressor's least pause, not the next quarter
+    # hour after a stop now; ten minutes into a run the zone started, not
+    # before the half hour is up.
     free = optimizer.solve(day)
 
     with caplog.at_level("INFO", logger="features.optimizer"):
@@ -2078,7 +2091,10 @@ def test_a_floor_run_under_way_keeps_the_zone_its_minimum_runtime(caplog):
         )
 
     assert "Previous plan does not hold" not in caplog.text
-    assert free.schedule[1] == 1
+    min_off = MPCConfig().heat_pump_min_off_steps
+    assert free.space_schedule[0] == 0
+    assert not any(free.schedule[:min_off])
+    assert free.schedule[min_off] == 1
     assert held.space_schedule[:2] == (1, 1)
     assert held.schedule[:2] == (0, 0)
 
@@ -2188,17 +2204,16 @@ def test_with_the_bias_steering_a_run_heats_at_its_least_but_into_export():
 
         return on, heat, above
 
-    # No sun: the least throughout, run longer than the plan left free to
-    # choose its power runs.
-    on, heat, above = plan(0.0)
-    free_on, free_heat, _ = plan(0.0, steered=False)
-    assert not above.any() and free_heat.max() > least_w + 1000.0
-    assert on.sum() > free_on.sum()
+    # No sun: the least throughout, steered or not.
+    assert not plan(0.0)[2].any()
+    assert not plan(0.0, steered=False)[2].any()
 
     # Sun beyond the least's ~0.35 kW draw: more, only where it pays for it;
-    # 250 W, which that draw takes all of: nothing more.
+    # 250 W, which that draw takes all of: nothing more. Without the bias
+    # nothing asks for the sun's heat: the least.
     assert plan(1500.0)[2].any()
     assert not plan(250.0)[2].any()
+    assert not plan(1500.0, steered=False)[2].any()
 
 
 def test_a_steered_run_rises_no_more_than_its_suns_heat():
@@ -2241,7 +2256,7 @@ def test_a_steered_run_rises_no_more_than_its_suns_heat():
 
 def test_in_the_cold_the_plan_expects_no_sun_the_bias_cannot_ask_for():
     """Below the controller's cold-widened least rise the bias leaves a run at
-    its least (features.ecodan.setpoint_bias_k): at -5 degC that rise at 18
+    its least (domain.ecodan.setpoint_bias_k): at -5 degC that rise at 18
     L/min is more than 1 kW of sun buys, so the plan expects the least; at
     5 degC it is not."""
 
@@ -2264,7 +2279,6 @@ def test_in_the_cold_the_plan_expects_no_sun_the_bias_cannot_ask_for():
                 outdoor_temperature_forecast=(outdoor_c,) * 48,
                 zone_loop_flows=((1.0, 18.0),),
                 zone_auto_adaptive=True,
-                zone_above_least=False,
             )
         )
         return max(result.space_heat_w)
@@ -2378,11 +2392,11 @@ def test_a_steered_run_goes_on_at_its_least_once_the_sun_has_gone():
     assert supply[2] < supply[1] - 0.5, "expected the supply to fall after it"
 
 
-def test_where_the_least_cannot_hold_the_band_the_fallback_heats_harder():
+def test_a_steered_run_stays_at_its_least_where_that_leaves_the_band():
     """Started just above a band that a run at its least cannot hold - the
     floor slower than the room - the plan reports how far the zone falls
-    below it; planned again above the least (MPCInput.zone_above_least) it
-    heats harder and holds more of it."""
+    below it and still heats at the least: earlier or longer, not harder
+    (user, 24 Nov 2026)."""
 
     optimizer = MPCOptimizer(
         THERMAL_MODEL,
@@ -2393,36 +2407,38 @@ def test_where_the_least_cannot_hold_the_band_the_fallback_heats_harder():
         space_cop_model=COP_MODEL,
     )
     least = optimizer.solve(_cold_day(steps=48, zone_auto_adaptive=True))
-    harder = optimizer.solve(
-        _cold_day(steps=48, zone_auto_adaptive=True, zone_above_least=True)
-    )
 
     assert least.zone_below_band_k > 0.1
-    assert max(harder.space_heat_w) > HEATING.min_heat_w + 1000.0
-    assert harder.zone_below_band_k < least.zone_below_band_k
+    assert max(least.space_heat_w) <= HEATING.min_heat_w + 1.0
 
 
 def test_the_floor_is_planned_no_further_than_its_runs_have_gone():
     """The zone's heat stays within the most the floor's runs have moved, the
-    range its COP model was fitted in, though the compressor gives more."""
+    range its COP model was fitted in, though the sun's surplus the bias
+    takes would buy more."""
+
+    def heat(circuit):
+        return np.asarray(
+            MPCOptimizer(
+                THERMAL_MODEL,
+                MPCConfig(),
+                cop_model=COP_MODEL,
+                building_model=TWO_NODE,
+                floor_circuit_model=circuit,
+                space_cop_model=COP_MODEL,
+            )
+            .solve(
+                _cold_day(
+                    steps=48, solar_forecast_w=[8000.0] * 48, zone_auto_adaptive=True
+                )
+            )
+            .space_heat_w
+        )
 
     capped = replace(HEATING, max_heat_w=2000.0)
-    free = np.asarray(_heat().space_heat_w)
-    heat = np.asarray(
-        MPCOptimizer(
-            THERMAL_MODEL,
-            MPCConfig(),
-            cop_model=COP_MODEL,
-            building_model=TWO_NODE,
-            floor_circuit_model=capped,
-            space_cop_model=COP_MODEL,
-        )
-        .solve(_cold_day(steps=48))
-        .space_heat_w
-    )
 
-    assert free.max() > capped.max_heat_w
-    assert heat.max() <= capped.max_heat_w + 1e-6
+    assert heat(HEATING).max() > capped.max_heat_w
+    assert heat(capped).max() <= capped.max_heat_w + 1e-6
 
 
 def test_the_plan_chooses_the_heating_supply():
@@ -2449,32 +2465,40 @@ def test_the_plan_chooses_the_heating_supply():
             assert supply[k + 1] >= supply[k] - 1e-6
 
 
-def test_the_controllers_floor_bounds_a_runs_supply_from_below():
-    """No supply below the controller's own floor (its least flow
-    temperature), though the zone wants less heat than that brings."""
+def test_a_run_moves_its_least_whatever_the_controllers_floor():
+    """With or without the auto-adaptive bias a run moves its least, and a
+    start's excess, whatever supply that takes - the controller's own floor
+    (its least flow temperature) left to the start's excess (user's rule, 26
+    Nov 2026)."""
 
     floored = replace(HEATING, min_supply_c=28.5)
-    result = MPCOptimizer(
-        THERMAL_MODEL,
-        MPCConfig(),
-        cop_model=COP_MODEL,
-        building_model=TWO_NODE,
-        floor_circuit_model=floored,
-        space_cop_model=COP_MODEL,
-    ).solve(
-        # Gains that leave the zone wanting less than that.
-        _cold_day(
-            steps=48,
-            outdoor_temperature_forecast=(0.0,) * 48,
-            zone_internal_gain_w=(800.0,) * 48,
-            zone_auto_adaptive=True,
-        )
-    )
-    on = np.asarray(result.space_schedule, dtype=bool)
 
-    assert on.any(), "expected the zone to be heated"
-    assert (np.asarray(result.space_heat_w)[on] >= floored.min_heat_w - 1e-3).all()
-    assert (np.asarray(result.space_supply_c)[on] >= 28.5 - 1e-3).all()
+    def solve(steered: bool):
+        return MPCOptimizer(
+            THERMAL_MODEL,
+            MPCConfig(),
+            cop_model=COP_MODEL,
+            building_model=TWO_NODE,
+            floor_circuit_model=floored,
+            space_cop_model=COP_MODEL,
+        ).solve(
+            # Gains that leave the zone wanting less than that.
+            _cold_day(
+                steps=48,
+                outdoor_temperature_forecast=(0.0,) * 48,
+                zone_internal_gain_w=(800.0,) * 48,
+                zone_auto_adaptive=steered,
+            )
+        )
+
+    for steered in (False, True):
+        result = solve(steered)
+        on = np.asarray(result.space_schedule, dtype=bool)
+
+        assert on.any(), "expected the zone to be heated"
+        assert np.asarray(result.space_heat_w)[on] == pytest.approx(
+            np.asarray(result.space_least_heat_w)[on], abs=1.0
+        )
 
 
 def test_without_a_heating_cop_model_the_plan_keeps_to_the_curve():
@@ -3795,6 +3819,41 @@ def test_the_least_heat_rises_with_the_speed_runs_hold_in_the_cold():
     assert (np.asarray(result.space_heat_w)[on] >= least_w - 1e-3).all()
 
 
+def test_in_frost_the_least_is_the_controllers_rise_the_coil_needs_more_speed_for():
+    """The controller holds its least rise over the return, not the
+    compressor's speed: where a frosting coil moves less heat at the held
+    speed, the least is the rise's heat at the floor's flow; where the held
+    speed moves more, that."""
+
+    frosting = replace(
+        COP_MODEL,
+        speed_heat_w=(600.0, 75.0, -5.0, 2.0),
+        held_speed_outdoor_c=(0.0, 10.0),
+        held_speed_hz=(35.0, 30.0),
+        frost_heat_loss=0.3,
+        defrost_max_rate_per_h=1.3,
+        frost_share_outdoor_c=(0.0, 4.0),
+        frost_shares=(1.0, 0.0),
+    )
+    circuit = replace(HEATING, flow_lpm=18.0)
+    optimizer = MPCOptimizer(
+        THERMAL_MODEL,
+        MPCConfig(),
+        cop_model=COP_MODEL,
+        building_model=TWO_NODE,
+        floor_circuit_model=circuit,
+        space_cop_model=frosting,
+    )
+    rise_w = ecodan.rise_heat_w(ecodan.MIN_RISE_K, 18.0, frosting.supply_overshoot)
+
+    # Frosting at 0 degC the held speed moves 0.7 x 3.2 kW = 2.2 kW.
+    assert frosting.held_heat_w(0.0) < rise_w
+    assert optimizer.least_heat_w(0.0) == pytest.approx(rise_w)
+    # At 10 degC, clear, the held speed moves more than the rise brings.
+    assert frosting.held_heat_w(10.0) > rise_w
+    assert optimizer.least_heat_w(10.0) == pytest.approx(frosting.held_heat_w(10.0))
+
+
 def test_a_run_the_zone_starts_from_off_moves_its_starts_excess_heat():
     """From off the compressor runs past the speed it holds for its first
     hour (HeatPumpCOPModel.start_excess_hz): in the steps after the one it
@@ -3844,3 +3903,57 @@ def test_a_run_the_zone_starts_from_off_moves_its_starts_excess_heat():
 
     assert under_way.space_schedule[0]
     assert under_way.space_least_heat_w[0] == pytest.approx(least_w + excess_w(900.0))
+
+
+def test_in_frost_a_run_heats_the_tank_less_by_what_defrosts_take_back():
+    """The tank's heat per step is the heat line less the mean heat defrosts
+    take back at that step's outdoor temperature (see
+    HeatPumpCOPModel.defrost_heat_w): nothing in mild air, most in frost."""
+
+    frosting = replace(
+        COP_MODEL,
+        defrost_max_rate_per_h=2.0,
+        defrost_half_outdoor_c=0.0,
+        defrost_width_k=1.0,
+        defrost_heat_j=1.8e6,
+    )
+    outdoor = tuple(-2.0 if k < 4 else 12.0 for k in range(len(SOLAR_FORECAST_W)))
+    data = _make_input(outdoor_temperature_forecast=outdoor)
+    plain = MPCOptimizer(THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL)
+    frosted = MPCOptimizer(THERMAL_MODEL, MPCConfig(), cop_model=frosting)
+
+    lost = [
+        a - b
+        for a, b in zip(
+            plain._tank_setting(data).heat_w,
+            frosted._tank_setting(data).heat_w,
+            strict=True,
+        )
+    ]
+
+    assert lost[0] == pytest.approx(frosting.defrost_heat_w(-2.0))
+    assert lost[0] > 5.0 * lost[-1] > 0.0
+
+
+def test_in_frost_the_floor_gets_less_heat_by_what_defrosts_take_back():
+    """What defrosts take from the floor's water is the floor's loss, at the
+    compressor's own draw: the same draw per heat it moves, and more of that
+    heat for the same comfort on a frosting coil (1.5 defrosts an hour at
+    the cold day's 5 degC)."""
+
+    frosting = replace(
+        COP_MODEL,
+        defrost_max_rate_per_h=2.0,
+        defrost_half_outdoor_c=6.0,
+        defrost_width_k=1.0,
+        defrost_heat_j=1.8e6,
+    )
+
+    def per_heat(result):
+        return sum(result.space_electrical_w) / sum(result.space_heat_w)
+
+    frosted, plain = _heat(frosting), _heat()
+
+    # Within the floors' lift: the frosting floor's longer runs end warmer.
+    assert per_heat(frosted) == pytest.approx(per_heat(plain), rel=0.02)
+    assert sum(frosted.space_heat_w) > 1.02 * sum(plain.space_heat_w)

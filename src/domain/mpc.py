@@ -220,14 +220,10 @@ class MPCInput:
     # circuit's runs ran at.
     zone_loop_flows: tuple[tuple[float, float], ...] = ()
     # Whether the controller is steered through its setpoint bias (see
-    # features.ecodan): a run then heats at its least, more - and rising -
+    # domain.ecodan): a run then heats at its least, more - and rising -
     # only into expected solar surplus. Left to itself the heat only falls
     # within a run.
     zone_auto_adaptive: bool = False
-    # The fallback where the least cannot hold the comfort band (see
-    # MPCResult.zone_below_band_k): a steered run may then heat above its
-    # least wherever the plan needs it.
-    zone_above_least: bool = False
     # Whether the heat pump is serving the zone right now, the space-heating
     # counterpart of boiler_on_current.
     space_on_current: bool = False
@@ -336,9 +332,6 @@ class MPCResult:
     space_schedule: tuple[int, ...] = ()
     space_heat_w: tuple[float, ...] = ()
     zone_temperatures: tuple[float, ...] = ()
-    # What the rest's thermostats read along the plan (deg C, see
-    # physics.zone_observations).
-    zone_rest_temperatures: tuple[float, ...] = ()
     # The slab under the thermostat's room the plan heats (deg C): the thermal
     # mass the floor's heat lands in, as planned rather than left alone.
     zone_mass_temperatures: tuple[float, ...] = ()

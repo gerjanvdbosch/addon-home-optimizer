@@ -158,6 +158,36 @@ def facade_irradiance_w_per_m2(
     )
 
 
+def _robust_horizon(grid: np.ndarray, per_day: np.ndarray) -> float:
+    """The angle of `grid` with the lowest cost summed over the days
+    (per_day: angle x day) that no single day sets, up or down. Down first:
+    the day whose absence raises the angle most is left out, should any -
+    alone it held a horizon the other days show open (real data, 20 Nov
+    2026: a morning warmed by an appliance, not the sun, held the west
+    horizon at 0 deg against 18 without it; three days later the low noon
+    sun the horizon kept off the glass showed 17). Then up: each day left out
+    in turn, the rest held down by no one day either, and the lowest of
+    those taken - 0, held open, where one day alone asked for it. The down
+    step inside each: with the one day that showed the low noon sun kept off
+    left out, that same appliance morning alone held the west horizon at 0
+    against 14-16 from the other days (real data, 24 Nov 2026), and the plan
+    let all of the winter noon sun onto the glass."""
+
+    def held_down_by_none(days: np.ndarray) -> float:
+        total = days.sum(axis=1)
+        raised = grid[np.argmin(total[:, None] - days, axis=0)]
+
+        if raised.max() > grid[np.argmin(total)]:
+            total = total - days[:, int(np.argmax(raised))]
+
+        return float(grid[np.argmin(total)])
+
+    return min(
+        held_down_by_none(np.delete(per_day, day, axis=1))
+        for day in range(per_day.shape[1])
+    )
+
+
 def _asleep_in_rest(model: BuildingThermalModel) -> float:
     """The share of the occupants' heat in the rest while they sleep: by floor
     area for a model saved without one."""
@@ -1087,6 +1117,28 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
 
         return np.where(valid, ratio, 1.0)
 
+    def _apply_sky(self, df: pd.DataFrame) -> None:
+        """The facade's forecast irradiance scaled in place by the measured
+        sky (see _measured_sky). A sky clearer than forecast has more beam,
+        not more diffuse light: the light the array measured beyond the
+        forecast is the sun's, which the obstructions across the street and
+        the side walls take off the glass, so the forecast's diffuse is kept
+        and the rest of the scaled total is beam. Scaled whole, a morning
+        forecast overcast that came out clear (sky 2-3) put 3-5 times the
+        clear-sky diffuse on the facade, 150-160 against 35-50 W/m2, onto
+        glass the low sun behind the houses opposite did not reach (real
+        data, 23-24 Nov 2026: the living room 280 W short of the model in
+        that sun). A sky cloudier than forecast takes both, and a facade the
+        sun does not shine on has no beam to carry it."""
+
+        sky = self._measured_sky(df)
+        direct = df["I_facade_direct_w_per_m2"].to_numpy(dtype=float)
+        diffuse = df["I_facade_w_per_m2"].to_numpy(dtype=float) - direct
+        clearer = (sky > 1.0) & (direct > 0.0)
+        direct = np.where(clearer, sky * direct + (sky - 1.0) * diffuse, sky * direct)
+        df["I_facade_direct_w_per_m2"] = direct
+        df["I_facade_w_per_m2"] = direct + np.where(clearer, diffuse, sky * diffuse)
+
     def _pv_power_per_irradiance(self, df: pd.DataFrame) -> float:
         """The array's output per W/m2 on its plane over the frame's sunny
         hours (see PV_CALIBRATION_MIN_IRRADIANCE_W_PER_M2): a median, since
@@ -1426,9 +1478,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             azimuth_deg=self.facade_azimuth_deg,
         )
 
-        sky = self._measured_sky(df)
-        df["I_facade_w_per_m2"] *= sky
-        df["I_facade_direct_w_per_m2"] *= sky
+        self._apply_sky(df)
 
         df["shutter_open_fraction"] = self._shutter_open_fraction(df)
         df["open_living"] = self._shutter_open_fraction(df, thermostat_room=True)
@@ -2010,9 +2060,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         self.pv_power_per_irradiance_m2 = 0.0
         df = self.prepare(df)
         self.pv_power_per_irradiance_m2 = self._pv_power_per_irradiance(df)
-        sky = self._measured_sky(df)
-        df["I_facade_w_per_m2"] *= sky
-        df["I_facade_direct_w_per_m2"] *= sky
+        self._apply_sky(df)
         self.sleep = self._measured_sleep(df)
         median_dt = float(df["dt_seconds"].median())
 
@@ -2746,10 +2794,9 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
     ) -> tuple[float, float]:
         """Each side's horizon (deg) that no single day sets: on a grid of
         HORIZON_SCAN_STEP_DEG, the angle where a fit's robust cost is lowest
-        with everything else held at x and the other side open, taken with
-        each local day left out in turn, the lowest of those - 0, held open,
-        where one day alone asked for it. Every angle of a side in one pass,
-        like a Jacobian."""
+        with everything else held at x and the other side open, robust to any
+        one local day either way (see _robust_horizon). Every angle of a side
+        in one pass, like a Jacobian."""
 
         grid = np.arange(
             0.0,
@@ -2773,8 +2820,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             per_day = np.stack(
                 [np.bincount(day, weights=angle.sum(axis=-1)) for angle in cost]
             )
-            without_one = per_day.sum(axis=1, keepdims=True) - per_day
-            angles[side] = float(grid[np.argmin(without_one, axis=0)].min())
+            angles[side] = _robust_horizon(grid, per_day)
 
         logger.info(
             "Building thermal calibration: horizon %.0f deg east and %.0f west of "
