@@ -35,7 +35,11 @@ from domain.physics import (
     zone_state_space,
 )
 from domain.time import LOCAL_TIMEZONE, to_local_time
-from features.building import BuildingThermalIdentifier, facade_irradiance_w_per_m2
+from features.building import (
+    BuildingThermalIdentifier,
+    _robust_horizon,
+    facade_irradiance_w_per_m2,
+)
 
 TRUE_VOLUME_M3 = 120.0
 TRUE_ZONE_AREA_M2 = 46.0
@@ -1336,7 +1340,8 @@ def test_forecast_presence_follows_its_weekday_habit():
 def test_forecast_takes_the_sky_ahead_from_the_pv_forecast():
     """The array is the facade's sun meter ahead as it is behind: forecast to
     give twice what it gives at Open-Meteo's irradiance on its plane, it puts
-    twice the sun on the zone."""
+    twice the sun on the zone - but for what the obstructions take off the
+    extra light, which comes as beam."""
 
     identifier, df, now = _calibrated()
     identifier.pv_power_per_irradiance_m2 = 2.0
@@ -1374,7 +1379,7 @@ def test_forecast_takes_the_sky_ahead_from_the_pv_forecast():
         * plain.loc[lit, ["living_gain_w", "living_air_gain_w", "living_sun_w"]].sum(
             axis=1
         ),
-        atol=1e-9,
+        rtol=1e-4,
     )
 
 
@@ -2296,6 +2301,21 @@ def test_a_horizon_is_found_where_no_single_day_sets_it():
     morning = (raw["target_time"].dt.hour < 9) & (raw["target_time"].dt.day != 3)
     raw.loc[morning, identifier.shutter_columns] = 0.0
     assert scan(raw) == (0.0, 0.0)
+
+
+def test_no_single_day_sets_the_horizon_either_way():
+    """Five days showing a horizon of 18 deg are not held open by one day
+    whose cost rises steeply with the angle; one day asking for a horizon
+    alone is held open; two days showing it open keep it open."""
+
+    grid = np.arange(0.0, 31.0, 2.0)
+    shows = np.abs(grid - 18.0)[:, None] * np.ones(5)
+    against = 40.0 * grid[:, None]
+    flat = np.zeros((len(grid), 5))
+
+    assert _robust_horizon(grid, np.hstack([shows, against])) == 18.0
+    assert _robust_horizon(grid, np.hstack([flat, shows[:, :1]])) == 0.0
+    assert _robust_horizon(grid, np.hstack([shows, against, against])) == 0.0
 
 
 def test_internal_gain_keeps_the_standby_whole():

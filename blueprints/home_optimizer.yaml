@@ -68,6 +68,29 @@ blueprint:
       selector:
         entity:
           domain: number
+    bias_room:
+      name: Auto-adaptive room feedback (optional)
+      description: >-
+        The room temperature the esphome-ecodan-hp controller works from (its
+        room feedback). With the zone setpoint below, the least bias - the
+        target a step below the room - is set on each change of either, and
+        the add-on's raise above it (its raise_bias, K) added: the add-on
+        plans every 5 minutes, the room changes in between, and the
+        controller's heat follows the target's distance from the room. Empty
+        sets the add-on's bias as it comes.
+      default: ""
+      selector:
+        entity:
+          domain: [ number, sensor ]
+    bias_setpoint:
+      name: Auto-adaptive zone setpoint (optional)
+      description: >-
+        The zone 1 room setpoint the esphome-ecodan-hp controller targets (see
+        the room feedback above).
+      default: ""
+      selector:
+        entity:
+          domain: [ number, sensor ]
     calibrate_time:
       name: Nightly calibration time
       description: When the models are calibrated.
@@ -109,6 +132,34 @@ variables:
   living: !input living_climate
   rest: !input rest_climates
   bias_number: !input bias_number
+  bias_room: !input bias_room
+  bias_setpoint: !input bias_setpoint
+  # The bias to set: with the room feedback and zone setpoint, the least -
+  # the largest 0.1 K step with the target strictly below the room, as the
+  # controller takes its target as reached only below it - plus the add-on's
+  # raise above it where the add-on set it within the last 15 minutes (three
+  # of its plans), so a stopped add-on leaves no raise behind; with
+  # the heat pump set to cool (the add-on's status, mode) or without them,
+  # the add-on's bias. Empty: nothing to set.
+  zone_bias_value: >-
+    {% set addon = states('sensor.home_optimizer_zone_bias') | float(none) %}
+    {% set room = states(bias_room) | float(none) if bias_room else none %}
+    {% set target = states(bias_setpoint) | float(none) if bias_setpoint else none %}
+    {% if room is none or target is none
+          or state_attr('sensor.home_optimizer_status', 'mode') == 'cooling' %}
+      {{ addon if addon is not none else '' }}
+    {% else %}
+      {% set least = [[(((room - target) * 10 - 0.001) | round(0, 'floor')) / 10,
+                       -2.5] | max, 0] | min %}
+      {% set raise = state_attr('sensor.home_optimizer_zone_bias', 'raise_bias') %}
+      {% set sensor = states.sensor.home_optimizer_zone_bias %}
+      {% if raise is number and sensor is not none
+            and now() - sensor.last_reported < timedelta(minutes=15) %}
+        {{ ([least + raise, 2.5] | min) | round(1) }}
+      {% else %}
+        {{ least }}
+      {% endif %}
+    {% endif %}
   calibrate_days: !input calibrate_days
   notify_devices: !input notify_devices
   stale_minutes: !input stale_minutes
@@ -165,6 +216,23 @@ triggers:
   - trigger: state
     entity_id: sensor.home_optimizer_zone_bias
     not_to: [ unknown, unavailable ]
+    id: zone_bias
+  # A state trigger above fires on the state alone, not on an attribute.
+  - trigger: state
+    entity_id: sensor.home_optimizer_zone_bias
+    attribute: raise_bias
+    id: zone_bias
+  # The room feedback and zone setpoint, where given: an event trigger, as an
+  # empty input matches no entity there rather than failing the automation.
+  - trigger: event
+    event_type: state_changed
+    event_data:
+      entity_id: !input bias_room
+    id: zone_bias
+  - trigger: event
+    event_type: state_changed
+    event_data:
+      entity_id: !input bias_setpoint
     id: zone_bias
   - trigger: time_pattern
     minutes: /5
@@ -424,13 +492,15 @@ actions:
           - condition: trigger
             id: zone_bias
           - condition: template
-            value_template: "{{ bias_number != '' }}"
+            value_template: >-
+              {{ bias_number != '' and zone_bias_value | string != ''
+                 and (states(bias_number) | float(none)) != (zone_bias_value | float | round(1)) }}
         sequence:
           - action: number.set_value
             target:
               entity_id: "{{ bias_number }}"
             data:
-              value: "{{ states('sensor.home_optimizer_zone_bias') | float(0) }}"
+              value: "{{ zone_bias_value | float | round(1) }}"
       # The add-on runs its jobs one at a time in the order they come, so the
       # plan is made from the state just updated.
       - alias: Plan
@@ -445,17 +515,16 @@ actions:
           - if:
               - condition: template
                 value_template: >-
-                  {{ bias_number != ''
-                     and has_value('sensor.home_optimizer_zone_bias')
+                  {{ bias_number != '' and zone_bias_value | string != ''
                      and has_value(bias_number)
                      and (states(bias_number) | float | round(1))
-                         != (states('sensor.home_optimizer_zone_bias') | float | round(1)) }}
+                         != (zone_bias_value | float | round(1)) }}
             then:
               - action: number.set_value
                 target:
                   entity_id: "{{ bias_number }}"
                 data:
-                  value: "{{ states('sensor.home_optimizer_zone_bias') | float }}"
+                  value: "{{ zone_bias_value | float | round(1) }}"
           - action: rest_command.home_optimizer_api
             data:
               endpoint: update

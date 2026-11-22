@@ -3,7 +3,12 @@ import pandas as pd
 
 from domain.config import Config
 from domain.dataset import DatasetDefinition
-from domain.time import LOCAL_TIMEZONE
+from domain.time import (
+    LOCAL_TIMEZONE,
+    QUARTERS_PER_DAY,
+    QUARTERS_PER_HOUR,
+    quarter_of_day,
+)
 from features.dataset import DatasetBuilder
 
 
@@ -55,8 +60,7 @@ class BaseloadForecaster:
     MEAN_WEEKS = 8
     BAND_WEEKS = 12
     BAND_QUANTILES = (0.1, 0.9)
-    QUARTERS_PER_HOUR = 4
-    QUARTERS_PER_WEEK = 7 * 24 * QUARTERS_PER_HOUR
+    QUARTERS_PER_WEEK = 7 * QUARTERS_PER_DAY
 
     def dataset(self, config: Config) -> DatasetDefinition:
         return (
@@ -80,17 +84,17 @@ class BaseloadForecaster:
 
         mean = np.asarray(self._habit(y, midnight, self.MEAN_WEEKS, None, 1))
         quarter = np.arange(self.QUARTERS_PER_WEEK)
-        hour = quarter // self.QUARTERS_PER_HOUR % 24
+        hour = quarter // QUARTERS_PER_HOUR % 24
         # A quarter hour's mean is of its weekday's days, a week apart, the
         # last of them 1-7 days before today: their middle is this many days ago.
-        last = (quarter // (24 * self.QUARTERS_PER_HOUR) - midnight.day_of_week) % 7
+        last = (quarter // QUARTERS_PER_DAY - midnight.day_of_week) % 7
         days_ago = 7 - last + 7 * (self.MEAN_WEEKS - 1) / 2
         trend = self._trend(y, midnight)[hour] * days_ago
 
         return (
-            self._habit(y, midnight, self.BAND_WEEKS, low, self.QUARTERS_PER_HOUR),
+            self._habit(y, midnight, self.BAND_WEEKS, low, QUARTERS_PER_HOUR),
             np.clip(mean + trend, 0.0, None).tolist(),
-            self._habit(y, midnight, self.BAND_WEEKS, high, self.QUARTERS_PER_HOUR),
+            self._habit(y, midnight, self.BAND_WEEKS, high, QUARTERS_PER_HOUR),
         )
 
     def _trend(self, y: pd.Series, midnight: pd.Timestamp) -> np.ndarray:
@@ -182,7 +186,4 @@ class BaseloadForecaster:
     def _slot(self, index: pd.DatetimeIndex) -> np.ndarray:
         """The quarter hour of the local week, Monday 00:00 = 0."""
 
-        return np.asarray(
-            (index.day_of_week * 24 + index.hour) * self.QUARTERS_PER_HOUR
-            + index.minute // 15
-        )
+        return np.asarray(index.day_of_week * QUARTERS_PER_DAY + quarter_of_day(index))

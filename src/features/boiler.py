@@ -275,29 +275,6 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
     # loss already handles that) and is not a claim of validated tap-water usage.
     EXCESS_LOSS_FLAG_SCALE_MULTIPLE = 3.0
 
-    # Sensitivity sweep (diagnostic only, does not change the fit): reports the
-    # excess-loss flag rate as if POST_HEATING_TAIL_SECONDS had been each of these
-    # durations instead, so a too-short assumed tail shows up as "flag rate keeps
-    # dropping well past 15 min" rather than being guessed at.
-    TAIL_SWEEP_MINUTES = (0, 5, 15, 30, 45, 60)
-
-    # Home Assistant device_tracker convention: only an explicit "not_home" state or
-    # (as InfluxDB actually exports these specific trackers) a numeric 0.0 is
-    # trusted as confirmed away - whitelist, not blacklist, the same principle as
-    # HeatPumpStates. A custom zone name could reflect a GPS-accuracy artifact
-    # while someone is still actually home, and anything else (including
-    # "unknown"/"unavailable" or a missing/NaN reading) means the tracker itself is
-    # unreliable right now - none of those may be read as "away", since this
-    # diagnostic's entire value depends on the away-bucket being trustworthy.
-    AWAY_PRESENCE_STATE = "not_home"
-    AWAY_PRESENCE_VALUE = 0.0
-
-    # Settling margin against tracker latency/GPS inaccuracy right at a home<->away
-    # transition - a detection-sensitivity choice, not a physical constant. Only
-    # samples this far into a continuous away run are trusted as "confirmed no one
-    # could have drawn water", used purely as an identification diagnostic below.
-    MIN_CONFIRMED_AWAY_SECONDS = 60.0 * 60.0
-
     # A run must reach this far past a start before its calorimetric heat counts
     # as the compressor's steady output: on real data the ramp is over within
     # ~13 minutes (see _identify_heat_input_ramp), so this leaves a margin
@@ -321,8 +298,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
 
     # Below this many directly-measured heating timesteps, a calorimetric sample
     # mean is not yet reliable enough to anchor q_in_nominal_w's bounds (see
-    # calibrate()) - same "enough samples to trust a sub-group mean" threshold
-    # already used for the presence diagnostic below.
+    # calibrate()).
     MIN_CALORIMETRIC_Q_IN_SAMPLES = 20
 
     # Width of the confidence interval (in standard errors of the calorimetric
@@ -352,10 +328,6 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         # configured volume once available.
         self.volume_l: float = 200.0
         self.parameter_std_errors: dict[str, float] | None = None
-        # Names of the presence-tracker columns dataset() requested, if any -
-        # overwritten by dataset() once available. Empty means no trackers
-        # configured, or prepare()/calibrate() called directly without dataset().
-        self.presence_columns: list[str] = []
         # The configured state labels (see HeatPumpStates); overwritten by
         # dataset() like the volume above.
         self.states = HeatPumpStates()
@@ -526,40 +498,6 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         else:
             df["q_in_override_w"] = np.nan
 
-        # Presence trackers are an independent, exogenous signal, not derived from
-        # boiler temperature: nobody home rules out a tap draw (barring a timed
-        # appliance). "confirmed_away_settled" is only True once every configured
-        # tracker has reported an explicit away reading (whitelist, not a blacklist
-        # of "everything but home" - a custom zone or GPS glitch must not count) for
-        # at least MIN_CONFIRMED_AWAY_SECONDS continuously - used purely as an
-        # identification diagnostic in calibrate(), never as a model input. Defaults
-        # to all-False if no trackers are configured.
-        present_columns = [c for c in self.presence_columns if c in df.columns]
-
-        if present_columns:
-            tracker_away = pd.concat(
-                [
-                    (df[column] == self.AWAY_PRESENCE_STATE)
-                    | (
-                        pd.to_numeric(df[column], errors="coerce")
-                        == self.AWAY_PRESENCE_VALUE
-                    )
-                    for column in present_columns
-                ],
-                axis=1,
-            )
-            confirmed_away = tracker_away.all(axis=1)
-
-            away_run_id = (confirmed_away != confirmed_away.shift()).cumsum()
-            away_run_start = df.groupby(away_run_id)["time"].transform("first")
-            seconds_into_away_run = (df["time"] - away_run_start).dt.total_seconds()
-
-            df["confirmed_away_settled"] = confirmed_away & (
-                seconds_into_away_run >= self.MIN_CONFIRMED_AWAY_SECONDS
-            )
-        else:
-            df["confirmed_away_settled"] = False
-
         df = df.reset_index(drop=True)
 
         logger.info("Boiler thermal preparation: %d valid points", len(df))
@@ -643,7 +581,6 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         boiler_on = train_df["boiler_on"].to_numpy(dtype=bool)
         dt_seconds = train_df["dt_seconds"].to_numpy(dtype=float)
         q_in_override = train_df["q_in_override_w"].to_numpy(dtype=float)
-        confirmed_away_settled = train_df["confirmed_away_settled"].to_numpy(dtype=bool)
 
         # q_in_nominal_w is only ever USED (see _steps) on heating
         # timesteps lacking a valid calorimetric override - wherever the
@@ -747,10 +684,9 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             (train_df["time"] - last_heating_time).dt.total_seconds().to_numpy()
         )
 
-        def tail_mask(tail_seconds: float) -> np.ndarray:
-            return (~boiler_on) & (seconds_since_heating_stop <= tail_seconds)
-
-        in_post_heating_tail = tail_mask(self.POST_HEATING_TAIL_SECONDS)
+        in_post_heating_tail = (~boiler_on) & (
+            seconds_since_heating_stop <= self.POST_HEATING_TAIL_SECONDS
+        )
         clean_transition = ~in_post_heating_tail[1:]
 
         decay_windows = self._clean_idle_decay_windows(
@@ -1046,151 +982,6 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
                 clustered_fraction * 100,
                 expected_by_chance * 100,
                 bottom_top_ratio,
-            )
-
-            # Tail-duration sensitivity sweep (diagnostic only, does not change the
-            # fit): if the flag rate keeps dropping well past the currently
-            # configured POST_HEATING_TAIL_SECONDS, that duration is too short for
-            # this installation's actual after-heat behavior.
-            def flag_rate(row_res: np.ndarray) -> float:
-                if len(row_res) == 0:
-                    return float("nan")
-                return float(
-                    np.mean(
-                        np.any(
-                            np.abs(row_res)
-                            > self.EXCESS_LOSS_FLAG_SCALE_MULTIPLE * f_scale,
-                            axis=1,
-                        )
-                    )
-                )
-
-            sweep_parts = []
-
-            for minutes in self.TAIL_SWEEP_MINUTES:
-                candidate_mask = (~boiler_on[:-1]) & (~tail_mask(minutes * 60.0)[1:])
-                candidate_rate = flag_rate(full_row_residuals[candidate_mask])
-                sweep_parts.append(f"{minutes}min={candidate_rate * 100:.1f}%")
-
-            logger.info(
-                "Boiler thermal calibration: excess-loss flag rate if the "
-                "post-heating tail exclusion had instead been each of these "
-                "durations: %s (diagnostic only, does not change the fit - if the "
-                "rate keeps dropping well past the currently configured %.0f min, "
-                "that tail is likely still too short for this installation).",
-                ", ".join(sweep_parts),
-                self.POST_HEATING_TAIL_SECONDS / 60.0,
-            )
-
-            # Presence diagnostic (does NOT affect the fit): confirmed absence rules
-            # out a real tap draw (barring a timed appliance), so comparing the
-            # excess-loss flag rate between confirmed-away and otherwise idle
-            # periods is a much more direct test than any residual-shape heuristic
-            # above. Requires both endpoints of the one-step interval to be settled
-            # away, and is skipped (not guessed at) if too little such data exists.
-            both_away = confirmed_away_settled[:-1] & confirmed_away_settled[1:]
-            away_residuals = full_row_residuals[idle_mask_train & both_away]
-            present_residuals = full_row_residuals[idle_mask_train & ~both_away]
-
-            if len(away_residuals) >= 20:
-                logger.info(
-                    "Boiler thermal calibration: excess-loss flag rate with "
-                    "nobody confirmed home (n=%d) vs. otherwise (n=%d): %.1f%% vs "
-                    "%.1f%% - if these are close, the excess loss is likely NOT "
-                    "tap draws (nobody could have used water); if confirmed-away "
-                    "is much lower, that supports real draws as (part of) the "
-                    "cause.",
-                    len(away_residuals),
-                    len(present_residuals),
-                    flag_rate(away_residuals) * 100,
-                    flag_rate(present_residuals) * 100,
-                )
-            else:
-                logger.info(
-                    "Boiler thermal calibration: not enough confirmed-away idle "
-                    "data (%d timesteps, need >=20) to compare excess-loss flag "
-                    "rates by presence - configure device trackers in "
-                    "Config.presence for this diagnostic, or wait for more data.",
-                    len(away_residuals),
-                )
-
-            # Gradient diagnostic (does NOT affect the fit): a real tap draw is
-            # not the only way a large top/bottom gradient could produce an
-            # apparent excess-loss residual. UA_mix_idle is a constant (linear)
-            # conductance - it cannot represent a gradient-dependent process
-            # such as a stronger convective mixing burst once stratification
-            # becomes more pronounced, which would masquerade as unexplained
-            # heat loss without any water actually leaving the tank. Comparing
-            # the flag rate at a large vs. small starting gradient (split at
-            # this run's own median, not an assumed threshold) tests this
-            # alternative directly.
-            starting_gradient = np.abs(T_top[:-1] - T_bottom[:-1])
-            idle_gradient = starting_gradient[idle_mask_train]
-            median_gradient = float(np.median(idle_gradient))
-
-            large_gradient_residuals = full_row_residuals[
-                idle_mask_train & (starting_gradient > median_gradient)
-            ]
-            small_gradient_residuals = full_row_residuals[
-                idle_mask_train & (starting_gradient <= median_gradient)
-            ]
-
-            logger.info(
-                "Boiler thermal calibration: excess-loss flag rate at a large "
-                "(>%.2f K, n=%d) vs small (<=%.2f K, n=%d) starting top/bottom "
-                "gradient: %.1f%% vs %.1f%% - if the large-gradient rate is "
-                "much higher, a gradient-dependent mixing process (not "
-                "captured by the current constant UA_mix_idle) is a plausible "
-                "alternative to tap draws for at least part of this signal; "
-                "if they are close, the gradient itself is likely not the "
-                "driver.",
-                median_gradient,
-                len(large_gradient_residuals),
-                median_gradient,
-                len(small_gradient_residuals),
-                flag_rate(large_gradient_residuals) * 100,
-                flag_rate(small_gradient_residuals) * 100,
-            )
-
-            # Absolute-temperature diagnostic (does NOT affect the fit): a small
-            # gradient often coincides with a recently-heated, hotter tank (both
-            # nodes near their post-heating peak) rather than the gradient
-            # itself driving anything. UA_top/UA_bottom are constants (Newton's
-            # law of cooling - loss proportional to T-T_ambient), but real
-            # natural-convection heat transfer to ambient air can scale
-            # super-linearly with T-T_ambient - a temperature-dependent effect
-            # this model cannot represent. Comparing the flag rate at a large
-            # vs. small starting T-T_ambient (split at this run's own median)
-            # isolates that from the gradient effect above.
-            starting_excess_temperature = (T_top[:-1] + T_bottom[:-1]) / 2.0 - (
-                T_ambient[:-1]
-            )
-            idle_excess_temperature = starting_excess_temperature[idle_mask_train]
-            median_excess_temperature = float(np.median(idle_excess_temperature))
-
-            hot_residuals = full_row_residuals[
-                idle_mask_train
-                & (starting_excess_temperature > median_excess_temperature)
-            ]
-            cool_residuals = full_row_residuals[
-                idle_mask_train
-                & (starting_excess_temperature <= median_excess_temperature)
-            ]
-
-            logger.info(
-                "Boiler thermal calibration: excess-loss flag rate at a large "
-                "(>%.1f K, n=%d) vs small (<=%.1f K, n=%d) starting "
-                "T-T_ambient: %.1f%% vs %.1f%% - if the hotter-tank rate is "
-                "much higher, a temperature-dependent (not just gradient- or "
-                "draw-driven) heat-transfer effect - e.g. super-linear natural "
-                "convection at higher T-T_ambient, which the current constant "
-                "UA cannot represent - is a plausible alternative explanation.",
-                median_excess_temperature,
-                len(hot_residuals),
-                median_excess_temperature,
-                len(cool_residuals),
-                flag_rate(hot_residuals) * 100,
-                flag_rate(cool_residuals) * 100,
             )
 
         std_errors = self._parameter_std_errors(robust_fit)
@@ -2589,10 +2380,10 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         more than the calibration diagnostics do - it is the same unproven,
         candidate signal, just exposed per-timestep instead of only summarized.
 
-        A real, additional confound (found via calibrate()'s own diagnostics on
-        real data, not yet corrected for): UA_top/UA_bottom are constants
-        (Newton's law of cooling, loss linear in T-T_ambient), but real
-        natural-convection heat transfer to ambient air can scale
+        A real, additional confound (found on real data, not yet corrected
+        for): UA_top/UA_bottom are constants (Newton's law of cooling, loss
+        linear in T-T_ambient), but real natural-convection heat transfer to
+        ambient air can scale
         super-linearly with T-T_ambient (the convective coefficient itself
         rises with temperature). On real data, the flag rate at a large vs.
         small starting T-T_ambient was 51.8% vs. 19.2% - a far larger gap than
@@ -2661,7 +2452,6 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
     def dataset(self, config: Config) -> DatasetDefinition:
         self.volume_l = float(config.heat_pump.boiler.volume)
         self.states = config.heat_pump.states
-        self.presence_columns = [f"presence_{i}" for i in range(len(config.presence))]
 
         builder = (
             DatasetBuilder()
@@ -2788,20 +2578,6 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             builder = builder.timeseries(
                 "booster",
                 config.heat_pump.booster,
-                interval=self.SAMPLE_INTERVAL,
-                aggregation="last",
-                fill="previous",
-            )
-
-        # Device trackers are an independent, exogenous signal (not derived from
-        # boiler temperature at all): nobody home rules out a tap draw (barring a
-        # timed appliance), so this can confirm genuinely draw-free idle windows in a
-        # way no residual-based inference can. Optional - config.presence may be
-        # empty if the user hasn't set trackers up.
-        for name, sensor in zip(self.presence_columns, config.presence, strict=True):
-            builder = builder.timeseries(
-                name,
-                sensor,
                 interval=self.SAMPLE_INTERVAL,
                 aggregation="last",
                 fill="previous",

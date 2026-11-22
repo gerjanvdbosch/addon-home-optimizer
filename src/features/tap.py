@@ -7,7 +7,7 @@ import pandas as pd
 from domain.config import Config, HeatPumpStates
 from domain.dataset import DatasetDefinition
 from domain.physics import MIXED_TAP_WATER_C, mains_water_temperature_c
-from domain.time import LOCAL_TIMEZONE
+from domain.time import LOCAL_TIMEZONE, QUARTERS_PER_DAY, quarter_of_day
 from features.boiler import BoilerThermalIdentifier
 from features.dataset import DatasetBuilder
 
@@ -64,8 +64,6 @@ class TapForecaster:
     BUDGET_DAYS = 7
     BUDGET_QUANTILE = 0.75
 
-    QUARTERS_PER_DAY = 96
-
     # Averaged per kelvin the drawn water is heated above the mains (see
     # MIXED_TAP_WATER_C), and turned back into heat with the mains of the day
     # forecast: a household's habit is the water it uses, and the colder mains
@@ -95,7 +93,7 @@ class TapForecaster:
         # The target is signed (noise, model error), but a tap draw can only
         # remove heat.
         forecast = pd.Series(
-            profile.reindex(self._quarter_of_day(future_index)).fillna(0.0).to_numpy()
+            profile.reindex(quarter_of_day(future_index)).fillna(0.0).to_numpy()
             * self._heated_k(future_index),
             index=future_index,
         ).clip(lower=0.0)
@@ -120,9 +118,9 @@ class TapForecaster:
         y = past["draw_w_per_k"].dropna()
         recent = y[y.index >= midnight - pd.Timedelta(days=self.PROFILE_DAYS)]
         profile = (
-            recent.groupby(self._quarter_of_day(recent.index))
+            recent.groupby(quarter_of_day(recent.index))
             .mean()
-            .reindex(range(self.QUARTERS_PER_DAY), fill_value=0.0)
+            .reindex(range(QUARTERS_PER_DAY), fill_value=0.0)
         )
         drawn = past["excess_loss_w"].dropna()
         week_start = midnight - pd.Timedelta(days=self.BUDGET_DAYS)
@@ -135,10 +133,6 @@ class TapForecaster:
         return profile, float(
             np.quantile(week.groupby(week.index.date).sum(), self.BUDGET_QUANTILE)
         )
-
-    @staticmethod
-    def _quarter_of_day(index: pd.DatetimeIndex) -> np.ndarray:
-        return np.asarray(index.hour * 4 + index.minute // 15)
 
     @staticmethod
     def _heated_k(index: pd.DatetimeIndex) -> np.ndarray:
@@ -160,7 +154,7 @@ class TapForecaster:
         if y.empty:
             return 0.0
 
-        quarter_s = 24 * 3600 / TapForecaster.QUARTERS_PER_DAY
+        quarter_s = 24 * 3600 / QUARTERS_PER_DAY
         start = (
             y.index[-1].normalize()
             if since is None

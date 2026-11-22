@@ -102,13 +102,16 @@ def min_rise_k(outdoor_c: float) -> float:
 
 def least_bias_k(room_c: float, setpoint_c: float) -> float:
     """The setpoint bias (K) at which the controller asks for its least: the
-    target strictly below the room, within a step of it, so the base rise."""
+    largest step with the target strictly below the room, so the base rise -
+    the controller takes its target as reached only below it (error < 0). The
+    room's distance in steps, less a thousandth of one so a room on a step
+    falls to the one below, rounded down; at most 0, where the setpoint alone
+    is below the room. As the user's Home Assistant template has it (25 Nov
+    2026), which sets it on each of the thermostat's reports."""
 
-    bias_k = (math.ceil(round((room_c - setpoint_c) / BIAS_STEP_K, 6)) - 1) * (
-        BIAS_STEP_K
-    )
+    bias_k = math.floor((room_c - setpoint_c) / BIAS_STEP_K - 0.001) * BIAS_STEP_K
 
-    return round(min(max(bias_k, -BIAS_LIMIT_K), BIAS_LIMIT_K), 1)
+    return round(min(max(bias_k, -BIAS_LIMIT_K), 0.0), 1)
 
 
 def setpoint_bias_k(

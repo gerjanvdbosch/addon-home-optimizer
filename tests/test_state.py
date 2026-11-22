@@ -422,3 +422,16 @@ def test_a_run_the_booster_finishes_is_drawn_as_ended():
         44.0,
         48.5,
     ]
+
+
+def test_a_state_update_keeps_the_plan():
+    """The plan a failed solve falls back on outlives the updates between
+    two solves."""
+
+    plan = object()
+    existing = State()
+    existing.plan = plan  # type: ignore[assignment]
+
+    state = _state_manager()._map(pd.DataFrame({"time": []}), existing)
+
+    assert state.plan is plan

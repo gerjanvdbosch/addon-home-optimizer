@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, time, timedelta
 
+import numpy as np
 import pandas as pd
 from dateutil.tz import tzlocal
 
@@ -7,6 +8,9 @@ from dateutil.tz import tzlocal
 # single instant, for a whole index at once. datetime.now().astimezone().tzinfo
 # is not it - that is today's fixed offset, an hour off past a DST change.
 LOCAL_TIMEZONE = tzlocal()
+
+QUARTERS_PER_HOUR = 4
+QUARTERS_PER_DAY = 24 * QUARTERS_PER_HOUR
 
 
 def parse_datetime(value: str) -> datetime:
@@ -35,3 +39,9 @@ def local_day_start(dt: datetime, days: int = 0) -> datetime:
     local_date = to_local_time(dt).date() + timedelta(days=days)
 
     return datetime.combine(local_date, time.min).astimezone()
+
+
+def quarter_of_day(index: pd.DatetimeIndex) -> np.ndarray:
+    """The quarter hour of the day on the index's own clock, 00:00 = 0."""
+
+    return np.asarray(index.hour * QUARTERS_PER_HOUR + index.minute // 15)

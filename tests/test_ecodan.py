@@ -1,7 +1,10 @@
+import math
+
+import numpy as np
 import pytest
 
-from features import ecodan
-from features.ecodan import asked_rise_k, rise_heat_w, setpoint_bias_k
+from domain import ecodan
+from domain.ecodan import asked_rise_k, rise_heat_w, setpoint_bias_k
 
 
 def test_the_bias_is_what_the_controller_ran_at_on_5_november():
@@ -78,3 +81,21 @@ def test_the_heat_given_is_the_rise_asked_plus_the_supplys_overshoot():
     assert bias(3000.0) > least
     assert bias(3000.0, overshoot) == least
     assert bias(4500.0, overshoot) < bias(4500.0)
+
+
+def test_the_least_bias_is_the_users_template():
+    """The least as the user's Home Assistant template sets it: the room's
+    distance from the setpoint in 0.1 K steps less a thousandth, floored,
+    within [-2.5, 0] - the target always strictly below the room."""
+
+    for setpoint_c in (15.0, 19.5, 20.0, 20.5, 21.0):
+        for room_c in np.round(np.arange(16.0, 23.0, 0.01), 2):
+            template = min(
+                max(math.floor((room_c - setpoint_c) * 10 - 0.001) / 10, -2.5), 0.0
+            )
+            least = ecodan.least_bias_k(room_c, setpoint_c)
+
+            assert least == pytest.approx(template)
+
+            if least > -2.5:
+                assert setpoint_c + least < room_c

@@ -8,7 +8,7 @@ import pytest
 from domain.config import HeatPumpStates
 from domain.models import HeatPumpCOPModel
 from domain.physics import CP_WATER_J_PER_KG_K, RHO_WATER_KG_PER_L
-from features.cop import HeatPumpCOPIdentifier
+from features.cop import DefrostFit, HeatPumpCOPIdentifier
 
 TRUE_ETA_CARNOT = 0.45
 TRUE_DELTA_T_COND = 5.0
@@ -825,6 +825,34 @@ def test_heating_fit_reads_the_approach_growing_with_the_heat_off_the_speed(tmp_
     assert model.cop(5.0, 28.0) == model.cop(5.0, 28.0, 6000.0)
 
 
+def test_heating_fit_reads_the_approach_growing_with_the_heat_at_its_own_approach():
+    """Floor runs whose spread in lift pins their own approach down - no DHW
+    fit to take it from - still read its growth with the heat off the speed,
+    about the heat they were fitted at (24 Nov 2026: left out there, the first
+    frost days took the growth out of the model)."""
+
+    rng = np.random.default_rng(4)
+    df = _simulate(rng, HEATING_STATE, t_supply=28.0)
+    df["compressor_frequency"] = rng.uniform(26.0, 50.0, size=N)
+    heat_w = 110.0 * df["compressor_frequency"]
+    # An approach as large as the real one (19.6 K), so it stays one at no
+    # heat (see HeatPumpCOPIdentifier._fit_part_load).
+    true = dataclasses.replace(
+        TRUE_COP_MODEL,
+        delta_t_evap=15.0,
+        approach_heat_w=float(heat_w.mean()),
+        approach_per_heat_k_per_w=3.0e-3,
+    )
+    df["P_el"] = heat_w / true.cop(df["T_outdoor"], 28.0, heat_w)
+    rise_k = heat_w / (FLOW_LPM / 60.0 * 4186.0)
+    df["T_return"] = 28.0 - (rise_k + rng.uniform(-0.25, 0.25, size=N))
+
+    model = HeatPumpCOPIdentifier(key="heating").calibrate(df)
+
+    assert model.approach_per_heat_k_per_w == pytest.approx(3.0e-3, rel=0.25)
+    assert model.cop(5.0, 28.0, 3000.0) > model.cop(5.0, 28.0, 5000.0)
+
+
 def test_heat_and_power_follow_the_speed_a_run_holds_at_its_outdoor_temperature():
     """The outdoor unit lets the compressor run faster in cold air: 70 Hz
     below 5 degC here, 60 Hz above. Heat and power follow the speed, so one
@@ -1047,3 +1075,293 @@ def test_heating_fit_reads_the_supplys_overshoot_over_the_flow_setpoint():
     assert at_base_k == pytest.approx(0.6, abs=0.02)
     assert gone_k == pytest.approx(4.0, abs=0.05)
     assert identifier._supply_overshoot(df.drop(columns="flow_setpoint")) == (0.0, 0.0)
+
+
+def test_the_defrost_rate_and_heat_are_read_from_running_minutes():
+    """Heating runs at -4 degC with a defrost every 40 running minutes past
+    the start-up, at 2 degC every 80, at 8 degC none: at most 1.5 an hour,
+    half that at 2 degC, next to none at 8. Each defrost reverses 6 kW for
+    four minutes against the steady 4 kW: 1.44 MJ."""
+
+    water_w_per_k = (RHO_WATER_KG_PER_L / 60.0) * CP_WATER_J_PER_KG_K * FLOW_LPM
+    rows = []
+    time = pd.Timestamp("2026-11-20 06:00", tz="UTC")
+    runs = (
+        ((-4.0, (45, 85, 125, 165, 205, 245)),) * 2
+        + ((2.0, (45, 125, 205)),) * 2
+        + ((8.0, ()),) * 2
+    )
+
+    for outdoor_c, thaws in runs:
+        for minute in range(285):
+            on = minute < 255
+            thawing = on and any(start <= minute < start + 4 for start in thaws)
+            heat_w = -2000.0 if thawing else 4000.0
+            rows.append(
+                dict(
+                    time=time,
+                    state=HEATING_STATE if on else "Uit",
+                    P_el=1200.0 if on else 0.0,
+                    flow_lpm=FLOW_LPM if on else 0.0,
+                    T_supply=30.0 + (heat_w / water_w_per_k if on else 0.0),
+                    T_return=30.0,
+                    temperature=outdoor_c,
+                    compressor_frequency=0.0 if thawing or not on else 50.0,
+                    defrost=1.0 if thawing else 0.0,
+                )
+            )
+            time += pd.Timedelta(minutes=1)
+
+    fit = HeatPumpCOPIdentifier(key="heating")._defrost(pd.DataFrame(rows))
+    model = HeatPumpCOPModel(
+        0.45,
+        5.0,
+        4.0,
+        defrost_max_rate_per_h=fit.max_rate_per_h,
+        defrost_half_outdoor_c=fit.half_outdoor_c,
+        defrost_width_k=fit.width_k,
+        defrost_heat_j=fit.heat_j,
+    )
+
+    assert model.defrost_rate_per_h(-4.0) == pytest.approx(1.5, rel=0.02)
+    assert model.defrost_rate_per_h(2.0) == pytest.approx(0.75, rel=0.05)
+    assert model.defrost_rate_per_h(8.0) < 0.05
+    assert fit.heat_j == pytest.approx(4 * 60.0 * 6000.0)
+    # Without the coil's temperature, no measured frost share.
+    assert fit.frost_coil_c is None
+    assert fit.share_outdoor_c == fit.shares == ()
+    # Each defrost from its start until its heat is back: its four minutes.
+    assert len(fit.thaws) == 2 * 6 + 2 * 3
+    assert all(end - start == pd.Timedelta(minutes=4) for start, end in fit.thaws)
+
+
+def test_the_coils_frost_approach_is_read_outside_the_defrosts():
+    """Readings whose COP falls short of a frost-free coil in proportion to
+    the share of time it frosts, by a 6 K wider approach where it frosts
+    throughout: read back from them, the defrosts' own spans left out."""
+
+    frosting = dataclasses.replace(
+        TRUE_COP_MODEL,
+        defrost_max_rate_per_h=1.5,
+        defrost_half_outdoor_c=1.0,
+        defrost_width_k=2.0,
+        frost_approach_k=6.0,
+    )
+    rng = np.random.default_rng(5)
+    df = _simulate(rng, HEATING_STATE, t_supply=28.0)
+    df["COP_measured"] = frosting.cop(df["T_outdoor"], df["T_supply"])
+    # A defrost's span, whose readings are the defrost's, not the coil's.
+    start = df["time"].iloc[10]
+    df.loc[10:14, "COP_measured"] = 0.5
+
+    frost_k = HeatPumpCOPIdentifier(key="heating")._fit_frost_approach(
+        df,
+        dataclasses.replace(frosting, frost_approach_k=0.0),
+        [(start, start + pd.Timedelta(minutes=20))],
+        np.zeros(len(df), dtype=bool),
+    )
+
+    assert frost_k == pytest.approx(6.0, rel=0.01)
+
+
+def test_the_frost_approach_is_read_from_the_readings_whose_coil_frosts():
+    """Where the coil's temperature tells, the readings it marks frosted run
+    a 6 K wider approach throughout and the rest none, whatever share the
+    model's line would give them: read back from the frosted ones alone."""
+
+    rng = np.random.default_rng(6)
+    df = _simulate(rng, HEATING_STATE, t_supply=28.0)
+    frosted = (df["T_outdoor"] < 2.0).to_numpy()
+    frosting = dataclasses.replace(
+        TRUE_COP_MODEL, frost_share_outdoor_c=(0.0,), frost_shares=(1.0,)
+    )
+    df["COP_measured"] = np.where(
+        frosted,
+        dataclasses.replace(frosting, frost_approach_k=6.0).cop(
+            df["T_outdoor"], df["T_supply"]
+        ),
+        TRUE_COP_MODEL.cop(df["T_outdoor"], df["T_supply"]),
+    )
+    # A line that puts the frost half way at 5 degC: wrong for these readings.
+    model = dataclasses.replace(
+        TRUE_COP_MODEL,
+        defrost_max_rate_per_h=1.5,
+        defrost_half_outdoor_c=5.0,
+        defrost_width_k=3.0,
+    )
+
+    frost_k = HeatPumpCOPIdentifier(key="heating")._fit_frost_approach(
+        df, model, [], frosted
+    )
+
+    assert frost_k == pytest.approx(6.0, rel=0.01)
+
+
+def test_the_frost_share_and_defrost_rate_are_read_from_the_coil():
+    """With the coil's temperature: heating runs at -4 degC frosting
+    throughout with a defrost every 40 minutes, at 2 degC frosting the first
+    two hours with three defrosts, at 8 degC clear. The coil frosts at the
+    -6 degC it read before the defrosts, not at the 0-1 degC of a clear one;
+    the share each frosts past the start-up and outside the defrosts' spans;
+    and the rate whose defrosts over the running minutes are those
+    counted."""
+
+    water_w_per_k = (RHO_WATER_KG_PER_L / 60.0) * CP_WATER_J_PER_KG_K * FLOW_LPM
+    rows = []
+    time = pd.Timestamp("2026-11-20 06:00", tz="UTC")
+    runs = (
+        ((-4.0, (45, 85, 125, 165, 205, 245), 255),) * 2
+        + ((2.0, (45, 85, 125), 135),) * 2
+        + ((8.0, (), 0),) * 2
+    )
+
+    for outdoor_c, thaws, frosts_until in runs:
+        for minute in range(285):
+            on = minute < 255
+            thawing = on and any(start <= minute < start + 4 for start in thaws)
+            heat_w = -2000.0 if thawing else 4000.0
+            rows.append(
+                dict(
+                    time=time,
+                    state=HEATING_STATE if on else "Uit",
+                    P_el=1200.0 if on else 0.0,
+                    flow_lpm=FLOW_LPM if on else 0.0,
+                    T_supply=30.0 + (heat_w / water_w_per_k if on else 0.0),
+                    T_return=30.0,
+                    temperature=outdoor_c,
+                    compressor_frequency=0.0 if thawing or not on else 50.0,
+                    defrost=1.0 if thawing else 0.0,
+                    T_coil=-6.0 if minute < frosts_until else outdoor_c - 3.0 + 4.0,
+                )
+            )
+            time += pd.Timedelta(minutes=1)
+
+    fit = HeatPumpCOPIdentifier(key="heating")._defrost(pd.DataFrame(rows))
+    model = HeatPumpCOPModel(
+        0.45,
+        5.0,
+        4.0,
+        defrost_max_rate_per_h=fit.max_rate_per_h,
+        frost_coil_c=fit.frost_coil_c,
+        frost_share_outdoor_c=fit.share_outdoor_c,
+        frost_shares=fit.shares,
+        defrost_heat_j=fit.heat_j,
+    )
+
+    assert fit.frost_coil_c == -6.0
+    # Past the 15-min start-up 240 running minutes a run, each defrost's span
+    # 5 of them (its 4 and the minute its heat is back): at -4 degC 210 left,
+    # all frosting; at 2 degC 225, 105 of them frosting.
+    assert model.frost_share(-4.0) == pytest.approx(1.0)
+    assert model.frost_share(2.0) == pytest.approx(105 / 225)
+    assert model.frost_share(8.0) == 0.0
+    running_h = 2 * 240 / 60.0
+    assert running_h * sum(
+        model.defrost_rate_per_h(t) for t in (-4.0, 2.0, 8.0)
+    ) == pytest.approx(2 * 6 + 2 * 3)
+    assert model.defrost_rate_per_h(-4.0) == pytest.approx(1.5, rel=0.05)
+    assert model.defrost_rate_per_h(8.0) == 0.0
+
+
+def test_the_frost_free_fit_leaves_out_the_readings_whose_coil_frosts():
+    """Readings below 2 degC whose coil reads frosted draw 15% more power
+    than the frost-free coil: with the coil's temperature the fit reads the
+    frost-free coil back; without it they pull it off."""
+
+    rng = np.random.default_rng(7)
+    df = _simulate(rng, SWW_STATE, t_supply=50.0)
+    frosted = df["T_outdoor"] < 2.0
+    df.loc[frosted, "P_el"] *= 1.15
+
+    blind = HeatPumpCOPIdentifier(key="dhw").calibrate(df)
+    df["T_coil"] = np.where(frosted, -8.0, 3.0)
+    identifier = HeatPumpCOPIdentifier(key="dhw")
+    # The threshold the defrosts give (see _defrost): these rows have none.
+    identifier._defrost = lambda df: DefrostFit(frost_coil_c=-2.0)
+    model = identifier.calibrate(df)
+
+    # Within the power noise's reach of the frost-free coil (seeds 7-9:
+    # 3.90-4.34 K at 4 K); blind, the approach runs onto its lower bound.
+    assert model.eta_carnot == pytest.approx(TRUE_ETA_CARNOT, rel=0.02)
+    assert model.delta_t_evap == pytest.approx(TRUE_DELTA_T_EVAP, rel=0.15)
+    assert blind.eta_carnot < 0.95 * TRUE_ETA_CARNOT
+    assert blind.delta_t_evap < 0.5 * TRUE_DELTA_T_EVAP
+
+
+def test_the_defrost_rate_levels_off_in_the_frost():
+    """At most the controller's defrosts per running hour however cold, half
+    of them at the half temperature, fewer as the air warms."""
+
+    model = HeatPumpCOPModel(
+        eta_carnot=0.45,
+        delta_t_cond=5.0,
+        delta_t_evap=4.0,
+        defrost_max_rate_per_h=1.5,
+        defrost_half_outdoor_c=2.0,
+        defrost_width_k=1.0,
+        defrost_heat_j=1.8e6,
+    )
+
+    assert HeatPumpCOPModel(0.45, 5.0, 4.0).defrost_heat_w(0.0) == 0.0
+    assert model.defrost_heat_w(None) == 0.0
+    assert model.defrost_rate_per_h(2.0) == pytest.approx(0.75)
+    assert model.defrost_rate_per_h(-30.0) == pytest.approx(1.5)
+    assert model.defrost_heat_w(-30.0) == pytest.approx(750.0)
+    assert model.defrost_rate_per_h(40.0) == pytest.approx(0.0, abs=1e-9)
+    assert model.defrost_rate_per_h(0.0) > model.defrost_rate_per_h(4.0)
+
+
+def test_a_frosting_coil_moves_less_heat_per_turn():
+    """Readings whose coil frosts move 20% less heat at the same speed and
+    outdoor temperature: the line read on the clear ones alone and the share
+    lost on the frosted, and the least heat lowered by that share as often as
+    the coil frosts."""
+
+    rng = np.random.default_rng(9)
+    line = (800.0, 60.0, -20.0, 3.0)
+    speed_hz = rng.uniform(26.0, 60.0, 600)
+    T_outdoor = rng.uniform(-4.0, 12.0, 600)
+    frosted = (T_outdoor < 2.0) & (rng.random(600) < 0.8)
+    heat_w = HeatPumpCOPModel.heat_at_speed_w(line, speed_hz, T_outdoor) * np.where(
+        frosted, 0.8, 1.0
+    )
+    df = pd.DataFrame(
+        {
+            "time": pd.date_range("2026-11-20", periods=600, freq="5min", tz="UTC"),
+            "compressor_frequency": speed_hz,
+            "T_outdoor": T_outdoor,
+            "Q_th": heat_w + rng.normal(0.0, 30.0, 600),
+        }
+    )
+
+    fitted, loss = HeatPumpCOPIdentifier(key="heating")._fit_speed_heat(df, frosted)
+
+    grid_hz, grid_c = np.meshgrid(
+        np.linspace(26.0, 60.0, 5), np.linspace(-4.0, 12.0, 5)
+    )
+    assert HeatPumpCOPModel.heat_at_speed_w(fitted, grid_hz, grid_c) == pytest.approx(
+        HeatPumpCOPModel.heat_at_speed_w(line, grid_hz, grid_c), rel=0.01
+    )
+    assert loss == pytest.approx(0.2, abs=0.01)
+
+    model = HeatPumpCOPModel(
+        0.45,
+        5.0,
+        4.0,
+        speed_heat_w=line,
+        frost_heat_loss=0.2,
+        held_speed_outdoor_c=(0.0, 10.0),
+        held_speed_hz=(35.0, 26.0),
+        defrost_max_rate_per_h=1.4,
+        frost_share_outdoor_c=(0.0, 4.0),
+        frost_shares=(1.0, 0.0),
+    )
+    clear_w = HeatPumpCOPModel.heat_at_speed_w(
+        line, np.interp(2.0, (0.0, 10.0), (35.0, 26.0)), 2.0
+    )
+
+    # At 2 degC the coil frosts half the time: a tenth less.
+    assert model.held_heat_w(2.0) == pytest.approx(0.9 * clear_w)
+    assert model.held_heat_w(10.0) == pytest.approx(
+        HeatPumpCOPModel.heat_at_speed_w(line, 26.0, 10.0)
+    )

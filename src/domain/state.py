@@ -5,6 +5,7 @@ plain series of timestamped points.
 """
 
 import logging
+import math
 from datetime import date, datetime, timezone
 from typing import Any, Generic, TypeVar
 
@@ -74,37 +75,11 @@ class SolcastForecast(BaseModel):
     p50: list[SeriesPoint[float]] = Field(default_factory=list)
     p90: list[SeriesPoint[float]] = Field(default_factory=list)
 
-    def items(self):
-        return (
-            ("p10", self.p10),
-            ("p50", self.p50),
-            ("p90", self.p90),
-        )
-
 
 class OpenMeteoForecast(BaseModel):
     temperature: list[SeriesPoint[float]] = Field(default_factory=list)
-    global_tilted_irradiance: list[SeriesPoint[float]] = Field(default_factory=list)
-    cloud_cover_low: list[SeriesPoint[float]] = Field(default_factory=list)
-    cloud_cover_mid: list[SeriesPoint[float]] = Field(default_factory=list)
-    cloud_cover_high: list[SeriesPoint[float]] = Field(default_factory=list)
-    wind_direction: list[SeriesPoint[float]] = Field(default_factory=list)
     wind_speed: list[SeriesPoint[float]] = Field(default_factory=list)
-    precipitation: list[SeriesPoint[float]] = Field(default_factory=list)
     dew_point: list[SeriesPoint[float]] = Field(default_factory=list)
-
-    def items(self):
-        return (
-            ("temperature", self.temperature),
-            ("global_tilted_irradiance", self.global_tilted_irradiance),
-            ("cloud_cover_low", self.cloud_cover_low),
-            ("cloud_cover_mid", self.cloud_cover_mid),
-            ("cloud_cover_high", self.cloud_cover_high),
-            ("wind_direction", self.wind_direction),
-            ("wind_speed", self.wind_speed),
-            ("precipitation", self.precipitation),
-            ("dew_point", self.dew_point),
-        )
 
 
 class Forecast(BaseModel):
@@ -210,9 +185,6 @@ class BuildingSchedule(BaseModel):
     # do - not acted on yet (see Optimization._zone). Its heat and power are
     # the heat pump's (see HeatPumpSchedule).
     temperatures: list[SeriesPoint[float]] = Field(default_factory=list)
-    # What the rest's thermostats read along the plan: the next plan takes
-    # from it when their loops close (see Optimization._zone).
-    rest_temperatures: list[SeriesPoint[float]] = Field(default_factory=list)
     # The supply each planned step runs the floor at: while cooling, the
     # setpoint the plan would give the heat pump. Only steps it runs.
     supply: list[SeriesPoint[float]] = Field(default_factory=list)
@@ -238,6 +210,23 @@ class Plan(BaseModel):
     made: datetime
     times: list[datetime]
     result: MPCResult
+
+    @field_validator("result", mode="before")
+    @classmethod
+    def supply_nan(cls, value: Any) -> Any:
+        """The supply's NaN where the floor is not run, read back from a
+        state.json that stored it as null: pydantic writes NaN to JSON as
+        null in some versions, and every plan stored so was dropped on
+        loading (the add-on, 24 Nov 2026)."""
+
+        if isinstance(value, dict) and value.get("space_supply_c"):
+            value = value | {
+                "space_supply_c": [
+                    math.nan if c is None else c for c in value["space_supply_c"]
+                ]
+            }
+
+        return value
 
 
 class Schedule(BaseModel):
