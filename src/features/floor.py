@@ -81,7 +81,8 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
     # Before it the water sees screed nearer its own temperature than the mass
     # node's mean, so the conductance a run implies is higher early on (real
     # data, Aug-Oct 2026: about 1300 W/K in the first half hour, 950-1000 W/K
-    # after two hours).
+    # after two hours) - and the building reads the screed from the water only
+    # until then (see BuildingThermalIdentifier._water_reading).
     SCREED_SETTLE = pd.Timedelta(hours=2)
 
     def __init__(

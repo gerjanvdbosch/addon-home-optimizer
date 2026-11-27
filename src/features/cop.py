@@ -19,6 +19,7 @@ from features.boiler import (
     booster_active,
     defrost_active,
     elapsed_seconds,
+    saved_flow_gain,
 )
 from features.dataset import DatasetBuilder
 from features.identifier import SystemIdentifier
@@ -184,6 +185,13 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         # The configured state labels; overwritten by dataset().
         self.states = HeatPumpStates()
         self.parameter_std_errors: dict[str, float] | None = None
+        # The water's flow per L/min its sensor reads (see
+        # BoilerThermalModel.flow_gain); set by load().
+        self.flow_gain = 1.0
+
+    def load(self, path: Path) -> None:
+        super().load(path)
+        self.flow_gain = saved_flow_gain(path)
 
     @property
     def mode(self) -> str:
@@ -292,6 +300,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             )
 
         df = self._bridge_reporting_gaps(df)
+        df["flow_lpm"] *= self.flow_gain
 
         # Before any reading is dropped, so a run's start is its real start.
         running = df["state"] == self.mode
@@ -1466,7 +1475,9 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             .reset_index(drop=True)
             .assign(
                 P_el=lambda d: pd.to_numeric(d["P_el"], errors="coerce"),
-                flow_lpm=lambda d: pd.to_numeric(d["flow_lpm"], errors="coerce"),
+                flow_lpm=lambda d: (
+                    pd.to_numeric(d["flow_lpm"], errors="coerce") * self.flow_gain
+                ),
             )
         )
         df["compressor_frequency"] = (
@@ -1975,6 +1986,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         # the one planning uses.
         held_out = HeatPumpCOPIdentifier(key=self.key, models_path=self.models_path)
         held_out.states = self.states
+        held_out.flow_gain = self.flow_gain
         model = held_out.calibrate(raw[raw["time"] < test_df["time"].iloc[0]])
 
         T_outdoor = test_df["T_outdoor"].to_numpy(dtype=float)

@@ -80,27 +80,78 @@ class TapForecaster:
         prepared: pd.DataFrame,
         steps: int = 48,
         habit: tuple[pd.Series, float | None] | None = None,
+        target_since: datetime | None = None,
     ) -> pd.Series:
         """The draws ahead from `habit` (see habit()), made from `prepared`
         (see prepare()) without one - which then need only reach back to
-        today's midnight."""
+        today's midnight. target_since: when today's tank target the draws
+        ahead are for began, None before one (see _delayed)."""
 
         profile, heavy_day_w = habit if habit is not None else self._habit(prepared)
         future_index = pd.date_range(
             start=prepared.index[-1], periods=steps + 1, freq="15min"
         )[1:]
+        drawn = prepared["excess_loss_w"].dropna()
+        forecast = self._expected_w(profile, future_index)
 
-        # The target is signed (noise, model error), but a tap draw can only
-        # remove heat.
-        forecast = pd.Series(
-            profile.reindex(quarter_of_day(future_index)).fillna(0.0).to_numpy()
-            * self._heated_k(future_index),
-            index=future_index,
+        if target_since is not None:
+            forecast = self._delayed(forecast, drawn, profile, target_since)
+
+        return self._within_todays_budget(forecast, drawn, heavy_day_w)
+
+    def _expected_w(self, profile: pd.Series, index: pd.DatetimeIndex) -> pd.Series:
+        """The profile's draws at these quarter hours (W). The target is
+        signed (noise, model error), but a tap draw can only remove heat."""
+
+        return pd.Series(
+            profile.reindex(quarter_of_day(index)).fillna(0.0).to_numpy()
+            * self._heated_k(index),
+            index=index,
         ).clip(lower=0.0)
 
-        return self._within_todays_budget(
-            forecast, prepared["excess_loss_w"].dropna(), heavy_day_w
+    def _delayed(
+        self, forecast: pd.Series, y: pd.Series, profile: pd.Series, since: datetime
+    ) -> pd.Series:
+        """The forecast with the draws the profile expected from `since` -
+        when the tank's target began - that have not come yet still to come
+        today, in the shape of today's rest: a household that showers later
+        than usual still showers. Drawn earlier than expected adds nothing,
+        and what has been drawn is held to the day's budget after (see
+        _within_todays_budget).
+
+        Real data, 91 evenings Aug-Nov 2026: a shower-size draw on 90, the
+        first never after 23:00. On the 18 that drew under 0.5 kWh by 22:00,
+        3.35 kWh came after; the forecast without this expected 2.39 at
+        22:00 and 1.06 for 2.09 at 22:30 - the draw gone once its usual
+        quarters had passed. Walk-forward from the 18:00 target, 18-23:30 h,
+        the evening's rest came out 0.644 kWh off against 0.662, 0.09 short
+        against 0.36; the late evenings 0.71 against 0.81, the others as
+        before (0.59, 0.71). Held back once half the evening's draws had
+        come, 0.617 - not worth a constant; the past evenings as far behind
+        as today at that hour (4-8 of 28) as the forecast, 0.694."""
+
+        quarter = pd.Timedelta(minutes=15)
+        start = pd.Timestamp(since).tz_convert(LOCAL_TIMEZONE).floor(quarter)
+        midnight = start.normalize() + pd.Timedelta(days=1)
+        expected = self._expected_w(
+            profile,
+            pd.date_range(start, forecast.index[0], freq=quarter, inclusive="left"),
         )
+        today = (forecast.index >= start) & (forecast.index < midnight)
+        missing_w = expected.sum() - y[y.index >= start].sum()
+
+        if not today.any() or missing_w <= 0.0:
+            return forecast
+
+        rest = forecast[today]
+        forecast = forecast.copy()
+        forecast[today] = (
+            rest + missing_w * rest / rest.sum()
+            if rest.sum() > 0.0
+            else np.r_[missing_w, np.zeros(len(rest) - 1)]
+        )
+
+        return forecast
 
     def habit(self, df: pd.DataFrame) -> tuple[pd.Series, float | None]:
         """(the draws per K above the mains per quarter hour of the day over

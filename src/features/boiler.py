@@ -387,7 +387,11 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
 
         return df
 
-    def prepare(self, df: pd.DataFrame) -> pd.DataFrame:
+    def prepare(self, df: pd.DataFrame, flow_gain: float | None = None) -> pd.DataFrame:
+        """The readings as the model takes them, the flow as the water really
+        has it: the sensor's reading times flow_gain, the model's
+        (BoilerThermalModel.flow_gain) unless given."""
+
         df = df.copy()
 
         required_columns = ["time", "T_ambient", "T_top", "T_bottom", "state"]
@@ -418,6 +422,11 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
 
         if "flow_lpm" in df.columns:
             df = self._bridge_flow_reporting_gaps(df)
+
+            if flow_gain is None:
+                flow_gain = (self.model.flow_gain if self.model else None) or 1.0
+
+            df["flow_lpm"] *= flow_gain
 
         # Booster heat still reaches the tank through the plate exchanger (it heats
         # the primary water), so the calorimetric override below covers it - this
@@ -551,7 +560,30 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         return windows
 
     def calibrate(self, df: pd.DataFrame) -> BoilerThermalModel:
-        df = self.prepare(df)
+        """Twice when the flow sensor's gain shows (see _identify_flow_gain):
+        on its own reading first, which the gain is read from - with that
+        fit's standing loss - and then on the flow the gain corrects, so
+        every heat the model is fitted to is the water's."""
+
+        flow_gain = self._identify_flow_gain(self._calibrate(df, flow_gain=1.0))
+
+        if flow_gain is not None:
+            logger.info(
+                "Boiler thermal calibration: the flow sensor reads %.3f of the "
+                "water's flow; fitted again on the corrected flow.",
+                1.0 / flow_gain,
+            )
+            self._calibrate(df, flow_gain)
+
+        self.model.flow_gain = flow_gain
+
+        return self.model
+
+    def _calibrate(self, df: pd.DataFrame, flow_gain: float) -> pd.DataFrame:
+        """Fits self.model to the readings with the flow times flow_gain, and
+        returns them as fitted."""
+
+        df = self.prepare(df, flow_gain)
 
         if len(df) < 10:
             raise ValueError("Not enough data points for calibration.")
@@ -1025,8 +1057,6 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         steady_w, ramp_seconds = self._identify_heat_input_ramp(df)
         self.model.q_in_steady_w = steady_w
         self.model.q_in_ramp_seconds = ramp_seconds
-        # Before the cold layer, which is read from the heat balance it sets.
-        self.model.calorimetric_gain = self._identify_calorimetric_gain(df)
         (
             self.model.cold_layer_fraction,
             self.model.cold_layer_above_ambient_k,
@@ -1063,13 +1093,9 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             )
 
         logger.info(
-            "Identified heat input: steady %s, ramp %s, tank heat per measured "
-            "heat %s, supply %s above the tank",
+            "Identified heat input: steady %s, ramp %s, supply %s above the tank",
             f"{steady_w:.0f} W" if steady_w else "not shown by this data",
             f"{ramp_seconds / 60:.1f} min" if ramp_seconds else "none",
-            "unknown"
-            if self.model.calorimetric_gain is None
-            else f"{self.model.calorimetric_gain:.2f}",
             "unknown"
             if self.model.supply_margin_k is None
             else f"{self.model.supply_margin_k:.1f} K",
@@ -1111,7 +1137,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
                 else f"{booster_electrical_w:.0f}",
             )
 
-        return self.model
+        return df
 
     def _identify_supply_margin(self, df: pd.DataFrame) -> float | None:
         """How much hotter the supply runs than the tank it charges once past a
@@ -1149,9 +1175,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         step_s = np.r_[np.diff(seconds), 0.0]
         since_start_s = seconds - pd.Series(np.where(onset, seconds, np.nan)).ffill()
         heat_j = (
-            pd.to_numeric(df["q_in_override_w"], errors="coerce").to_numpy()
-            * (self.model.calorimetric_gain or 1.0)
-            * step_s
+            pd.to_numeric(df["q_in_override_w"], errors="coerce").to_numpy() * step_s
         ) * compressor
         heat_so_far_j = (
             pd.Series(heat_j).groupby(np.cumsum(onset)).cumsum() - heat_j / 2
@@ -1240,7 +1264,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
     MIN_COLD_LAYER_RUNS = 10
     # Runs hotter than the previous one left the tank are mostly legionella
     # runs, a few a month: fewer than this and one tap during a run could set
-    # the calorimetric gain.
+    # the flow sensor's gain.
     MIN_GAIN_RUNS = 3
 
     # The mark of cold water drawn in: the bottom sensor this much below its
@@ -1362,7 +1386,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         bottom, so a sensor holds until the front reaches it. Fitted on Jun -
         Oct 2026: the bottom sensor above 103 l, the top above 136 l, the
         front 33 l - the top below the outlet, which a run's circulation
-        leaves warmer water above (see _identify_calorimetric_gain)."""
+        leaves warmer water above (see _identify_flow_gain)."""
 
         model = self.model
 
@@ -1485,27 +1509,23 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
 
         return spans
 
-    def _identify_calorimetric_gain(self, df: pd.DataFrame) -> float | None:
-        """The heat a run puts into the tank per unit of calorimetric heat (-):
-        the tank's rise plus the standing loss over the heat measured going in,
-        summed over the stretches of runs where the tank was mixed and hotter
-        than the previous run had left it. None without MIN_GAIN_RUNS of them.
+    def _identify_flow_gain(self, df: pd.DataFrame) -> float | None:
+        """The water's flow per unit of the flow sensor's reading (-; see
+        BoilerThermalModel.flow_gain): the tank's rise plus the standing loss
+        over the heat the reading gives going in, summed over the stretches of
+        runs where the tank was mixed and hotter than the previous run had left
+        it. None without MIN_GAIN_RUNS of them.
 
         A run's circulation does not reach the top of the tank: above where it
         draws, warmer water from earlier stands still until the circulated
-        water passes its temperature, and only then mixes in. Below that, the
-        sensors rose a median 1.49 times the measured heat, past it 1.13 (real
-        data, 150 days: what 150 of the 200 l rising alone gives against the
-        whole tank), and from where a run first mixed its sensors to the
-        settled end a median 1.42 per run - neither of which is the
-        calorimetry.
-        Hotter than the previous run left it, no warmer water can stand above
-        the draw, so the whole tank heats: legionella runs past 48 degC, by the
-        heat pump 1.14 and by the booster 1.15 (real data, 10 runs over 150
-        days; the booster's electrical draw is 1.13 times its calorimetric
-        heat, pumps and controls included). The calorimetry under-reads: why
-        is not known. A stretch counts once it has had at least two sensor
-        steps of heat, so the sensors' resolution does not dominate it.
+        water passes its temperature, and only then mixes in - so earlier in a
+        run the sensors show only part of the tank's heat. Hotter than the
+        previous run left it, no warmer water can stand above the draw, so the
+        whole tank heats: legionella runs past 48 degC, by the heat pump and by
+        the booster alike (real data, 11 runs Jun-Oct 2026: 1.12 at the
+        compressor's 2.9 K rise, 1.13 at the booster's 1.4 K - a proportional
+        error, so the flow's). A stretch counts once it has had at least two
+        sensor steps of heat, so the sensors' resolution does not dominate it.
         """
 
         on = df["boiler_on"].to_numpy(dtype=bool)
@@ -1592,7 +1612,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         full at the stratification typical of a run start: a tank mixed by a run
         has none until it is tapped again.
 
-        The heat put in is the tank's (see _identify_calorimetric_gain). The
+        The heat put in is the water's (see BoilerThermalModel.flow_gain). The
         layer is the water neither sensor shows, at an effective temperature:
         cold water below the bottom one, and above where a run's circulation
         draws, warmer water left by the previous run - so a cold tank holds
@@ -1633,9 +1653,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         loss_w = self.model.ua_top_w_per_k * (
             top - ambient
         ) + self.model.ua_bottom_w_per_k * (bottom - ambient)
-        net_j = (
-            heat_w.to_numpy() * (self.model.calorimetric_gain or 1.0) - loss_w
-        ) * step_s
+        net_j = (heat_w.to_numpy() - loss_w) * step_s
         heat_capacity_j_per_k = (
             RHO_WATER_KG_PER_L * self.model.volume_l * CP_WATER_J_PER_KG_K
         )
@@ -1884,12 +1902,9 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             end = settling.index[-1] if len(settling) else stop
             peaks.append(float(T_average.loc[start:end].max()))
 
-        # As the tank takes it up (see _identify_calorimetric_gain): then the
-        # resistive element's heat is its draw (real data: 2.19 kW drawn, 1.94
-        # kW measured, 2.21 kW taken up).
-        booster_heat_w = df.loc[booster, "q_in_override_w"].median() * (
-            self.model.calorimetric_gain or 1.0
-        )
+        # From the corrected flow (see BoilerThermalModel.flow_gain) the
+        # resistive element's heat is its draw.
+        booster_heat_w = df.loc[booster, "q_in_override_w"].median()
         booster_electrical_w = (
             df.loc[booster, "power"].median() if "power" in df.columns else np.nan
         )
@@ -1952,9 +1967,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         loss_w = model.ua_top_w_per_k * (top - T_ambient) + model.ua_bottom_w_per_k * (
             bottom - T_ambient
         )
-        net_j = (
-            np.where(on, heat_w * (model.calorimetric_gain or 1.0), 0.0) - loss_w
-        ) * np.r_[np.diff(seconds), 0.0]
+        net_j = (np.where(on, heat_w, 0.0) - loss_w) * np.r_[np.diff(seconds), 0.0]
         heat_capacity_j_per_k = (
             RHO_WATER_KG_PER_L * model.volume_l * CP_WATER_J_PER_KG_K
         )
@@ -2584,3 +2597,15 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             )
 
         return builder.build()
+
+
+def saved_flow_gain(path: Path) -> float:
+    """The flow sensor's gain (see BoilerThermalModel.flow_gain) as the
+    boiler's calibration saved at path last identified it - the boiler is
+    calibrated first (see app.bootstrap) - or 1.0 without one: what every other
+    model reads the flow by."""
+
+    boiler = BoilerThermalIdentifier()
+    boiler.load(path)
+
+    return (boiler.model.flow_gain if boiler.model else None) or 1.0

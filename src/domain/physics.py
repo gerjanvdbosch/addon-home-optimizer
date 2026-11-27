@@ -565,18 +565,14 @@ def zone_observations(model: BuildingThermalModel) -> np.ndarray:
     living room's thermostat and the rest of the house's sensors averaged by
     floor area.
 
-    Operative temperatures: a wall-mounted sensor exchanges longwave radiation
-    with the floor as well as the room, so it follows the floor's surface in
-    part (see BuildingThermalModel.sensor_mass_fraction). A measurement
+    Each reads its room's air: a share following the floor's surface (an
+    operative reading) was redundant over a year's fit (Nov 2026: equal
+    out-of-sample error held at 0, no parameter at a bound). A measurement
     equation, not a heat balance: it moves no energy.
     """
 
-    fraction = model.sensor_mass_fraction
     rows = np.zeros((2, zone_size(model)))
-
-    for room, surface in enumerate(_surfaces(model)):
-        rows[room, room] = 1.0 - fraction
-        rows[room, surface] = fraction
+    rows[0, 0] = rows[1, 1] = 1.0
 
     # The thermostat sits in the living room's air, not in its walls.
     air = zone_living_air(model)

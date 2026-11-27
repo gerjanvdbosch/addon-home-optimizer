@@ -54,9 +54,6 @@ TRUE_MODEL = BuildingThermalModel(
     c_air_j_per_k=3.0 * RHO_AIR_KG_PER_M3 * TRUE_VOLUME_M3 * CP_AIR_J_PER_KG_K,
     c_mass_j_per_k=18.0e6,
     a_eff_m2=4.5,
-    # A pure air sensor, so these tests keep measuring the room nodes
-    # themselves; the operative-temperature reading has its own test below.
-    sensor_mass_fraction=0.0,
     internal_gain_fraction=0.6,
     a_eff_rest_m2=1.5,
     ua_rooms_w_per_k=60.0,
@@ -1147,15 +1144,14 @@ def test_trajectory_is_the_filter_until_now_and_the_forecast_after():
 
 def test_two_node_forecast_carries_the_thermostat_reading():
     """The curve drawn against the measurement has to be the same quantity:
-    the thermostat reads part of its room's slab as well."""
+    the thermostat reads its room's air, not its slab."""
 
     identifier, df, now = _calibrated()
-    identifier.model = replace(identifier.model, sensor_mass_fraction=0.4)
 
     forecast = identifier.forecast(df, now)
 
     assert forecast["reading"].to_numpy() == pytest.approx(
-        0.6 * forecast["living"].to_numpy() + 0.4 * forecast["slab_living"].to_numpy()
+        forecast["living"].to_numpy()
     )
 
 
@@ -1460,8 +1456,8 @@ def test_extensions_are_depths_over_the_glazings_width():
         "west": 0.0,
     }
     lower, _, upper = identifier._bounds()
-    assert lower[11] == upper[11] == pytest.approx(2.4 / width_m)
-    assert lower[12] == upper[12] == 0.0
+    assert lower[10] == upper[10] == pytest.approx(2.4 / width_m)
+    assert lower[11] == upper[11] == 0.0
 
 
 def test_extensions_belong_to_the_thermostats_room():
@@ -1681,7 +1677,6 @@ def test_a_screed_holds_part_of_the_slabs_heat_at_the_floors_surface():
     # Surface up to the room, conductance down to the concrete.
     assert capacity[0] * a[0, 4] == pytest.approx(model.ua_air_mass_w_per_k * share)
     assert capacity[4] * a[4, 2] == pytest.approx(1900.0 * share)
-    assert zone_observations(model)[0, 4] == model.sensor_mass_fraction
     assert zone_state_space(TRUE_MODEL)[0].shape == (4, 4)
 
 
@@ -2034,105 +2029,8 @@ def test_the_day_the_windows_follow_is_the_last_24_hours():
     assert prepared["T_out_day"].iloc[200] == pytest.approx(12.0, abs=0.1)
 
 
-def test_observation_is_air_alone_without_a_radiant_share():
+def test_observation_is_the_rooms_air():
     assert zone_observation(TRUE_MODEL).tolist() == [1.0, 0.0, 0.0, 0.0]
-
-
-def test_observation_weighs_air_against_mass():
-    """A wall thermostat reads an operative temperature: part its room, part
-    the surfaces around it, and the two shares are one reading."""
-
-    model = replace(TRUE_MODEL, sensor_mass_fraction=0.3)
-
-    assert zone_observation(model).tolist() == pytest.approx([0.7, 0.0, 0.3, 0.0])
-    assert zone_observation(model).sum() == pytest.approx(1.0)
-
-
-def _simulate_operative(rng: np.random.Generator, fraction: float) -> pd.DataFrame:
-    """The same house, read by thermometers that also see the surfaces."""
-
-    identifier = _identifier()
-    prepared = identifier.prepare(_raw_frame())
-    true_model = replace(TRUE_MODEL, sensor_mass_fraction=fraction)
-    inputs = identifier._inputs(true_model, prepared)
-
-    a_d, b_d = discretize_zoh(*zone_state_space(true_model), DT_SECONDS)
-    observations = zone_observations(true_model)
-
-    state = np.full(4, 21.0)
-    readings = np.empty((len(prepared), 2))
-
-    for i in range(len(prepared)):
-        readings[i] = observations @ state
-        state = a_d @ state + b_d @ inputs[i]
-
-    noisy = readings + rng.normal(0.0, MEASUREMENT_NOISE_STD_C, readings.shape)
-    read = np.round(noisy / SENSOR_RESOLUTION_C) * SENSOR_RESOLUTION_C
-
-    raw = _raw_frame()
-    raw["room_temperature_0"] = read[:, 0]
-    raw["room_temperature_1"] = read[:, 1]
-
-    return raw
-
-
-def test_calibrate_recovers_the_radiant_share_of_the_reading():
-    """Identifiable because it changes the shape of the response, not its
-    level: the mass node moves slower than the air, so how much of it the
-    reading carries sets how slowly the reading itself responds."""
-
-    identifier = _identifier()
-
-    model = identifier.calibrate(_simulate_operative(np.random.default_rng(3), 0.3))
-
-    assert model.sensor_mass_fraction == pytest.approx(0.3, abs=0.15)
-    assert model.ua_envelope_w_per_k == pytest.approx(
-        TRUE_MODEL.ua_envelope_w_per_k, rel=0.25
-    )
-
-
-def test_filter_corrects_the_mass_node_through_a_mixed_reading():
-    """With the readings carrying part of the slabs, the filter can correct a
-    state nothing measures directly - the rooms alone leave it free-running."""
-
-    rng = np.random.default_rng(5)
-    identifier = _identifier()
-    prepared = identifier.prepare(_raw_frame())
-    true_model = replace(TRUE_MODEL, sensor_mass_fraction=0.3)
-    inputs = identifier._inputs(true_model, prepared)
-    a, b = zone_state_space(true_model)
-    a_d, b_d = discretize_zoh(a, b, DT_SECONDS)
-    observations = zone_observations(true_model)
-
-    state = np.array([21.0, 21.0, 24.0, 24.0])
-    states = np.empty((len(prepared), 4))
-
-    for i in range(len(prepared)):
-        states[i] = state
-        state = a_d @ state + b_d @ inputs[i]
-
-    measured = states @ observations.T + rng.normal(
-        0.0, MEASUREMENT_NOISE_STD_C, (len(states), 2)
-    )
-    dt_seconds = prepared["dt_seconds"].to_numpy(dtype=float)
-
-    def mass_error(obs: np.ndarray) -> float:
-        estimates = kalman_states(
-            a,
-            b,
-            measured,
-            inputs,
-            dt_seconds,
-            identifier.PROCESS_NOISE_W,
-            identifier.SENSOR_RESOLUTION_K**2 / 12.0,
-            obs,
-            identifier.DISTURBANCE_INPUTS,
-        )
-        return float(np.abs(estimates[50:, 2] - states[50:, 2]).mean())
-
-    rooms_alone = zone_observations(replace(true_model, sensor_mass_fraction=0.0))
-
-    assert mass_error(observations) < mass_error(rooms_alone)
 
 
 def test_filter_lets_an_unmodelled_floor_flow_disturb_the_mass():
@@ -2501,6 +2399,7 @@ def test_the_water_reads_the_screed_once_a_run_settled():
             "state_1": state,
             "state_2": state,
             "T_supply": [np.nan, 30.0, 30.0, 30.0, 30.0, 16.0],
+            "T_return": [np.nan, 26.0, 26.0, 26.0, 26.0, 18.0],
             "Q_floor_w": [0.0, 4500.0, 4000.0, 3500.0, 3000.0, -1500.0],
             # Only the living room's loops open in the fifth quarter hour.
             "floor_open_living": [np.nan, share, share, share, share, share],
@@ -2540,3 +2439,53 @@ def test_the_water_reads_the_screed_once_a_run_settled():
 
     unread, _ = identifier._water_reading(model, df, None)
     assert np.isnan(unread).all()
+
+
+def test_the_water_is_not_read_once_the_screed_settled_nor_in_a_defrost():
+    """Past FloorCircuitIdentifier.SCREED_SETTLE into a run the water sees the
+    screed by the pipes, warmer than the pipe half; in a defrost, or while the
+    loops' water still warms, it sees no steady exchange (see
+    _water_reading)."""
+
+    identifier = _identifier()
+    steps = 12
+    df = pd.DataFrame(
+        {
+            "time": pd.Timestamp("2026-07-01T00:00Z")
+            + pd.to_timedelta(np.arange(steps) * DT_SECONDS, unit="s"),
+            "state": ["Uit"] + ["Verwarmen"] * (steps - 1),
+            "state_0": ["Uit"] + ["Verwarmen"] * (steps - 1),
+            "state_1": ["Uit"] + ["Verwarmen"] * (steps - 1),
+            "state_2": ["Uit"] + ["Verwarmen"] * (steps - 1),
+            "T_supply": [np.nan] + [30.0] * (steps - 1),
+            # Samples of the sixth step: the loops' water still warms a
+            # sensor step (water mean 25.0 -> 25.5).
+            **{
+                f"T_{name}_{i}": [np.nan] * 5
+                + [value + 0.5 * i / 2]
+                + [value + 0.25] * (steps - 6)
+                for name, value in (("supply", 29.75), ("return", 20.25))
+                for i in range(3)
+            },
+            "Q_floor_w": [0.0] + [3000.0] * (steps - 1),
+            "floor_open_living": [np.nan]
+            + [identifier.living_area_fraction] * (steps - 1),
+            "floor_open_rest": [np.nan]
+            + [1 - identifier.living_area_fraction] * (steps - 1),
+            "floor_flow_lpm": [np.nan] + [18.0] * (steps - 1),
+            "flow_lpm": [0.0] + [18.0] * (steps - 1),
+            # Five minutes of a defrost in the fourth step.
+            "defrost": [0.0] * 3 + [1 / 3] + [0.0] * (steps - 4),
+        }
+    )
+
+    water, _ = identifier._water_reading(TRUE_MODEL, df, 1600.0)
+    # From its first step's first sample, the latest it can have begun.
+    since = df["time"] - df["time"].iloc[1] - pd.Timedelta(seconds=DT_SECONDS / 3)
+
+    assert np.isnan(water[[3, 5]]).all()
+    assert np.isfinite(water[[4, 6]]).all()
+    assert np.isfinite(
+        water[(since > timedelta(hours=1)) & (since < timedelta(hours=1, minutes=45))]
+    ).all()
+    assert np.isnan(water[since >= timedelta(hours=2)]).all()

@@ -401,7 +401,7 @@ Home Optimizer writes the following entities to Home Assistant:
 | `sensor.home_optimizer_zone_rest_setpoint`                | Other rooms' thermostats' setpoint (°C)                                                    |
 | `sensor.home_optimizer_zone_supply`                       | Supply setpoint (°C) while a zone run is under way (`unknown` otherwise)                   |
 | `sensor.home_optimizer_zone_bias`                         | Auto-adaptive setpoint bias (°C) for the heat pump, only with `heat_pump.auto_adaptive` on |
-| `sensor.home_optimizer_defrosts_{today,tomorrow}`         | Defrosts of the day, a whole count: today measured since midnight plus those the plan expects, tomorrow expected; attributes `measured` and `planned` (the two parts, whole), `frost_hours` (hours the coil is expected to frost), `frost_percentage` (that share of the planned running time) and `defrost_heat_kwh` (heat the defrosts take back) |
+| `sensor.home_optimizer_defrosts_{today,tomorrow}`         | Defrosts of the day                                                                        |
 | `sensor.home_optimizer_cost_{today,tomorrow}`             | Electricity cost of the day (EUR)                                                          |
 | `sensor.home_optimizer_heat_pump_energy_{today,tomorrow}` | Heat pump electricity of the day (kWh)                                                     |
 | `sensor.home_optimizer_baseload_energy_{today,tomorrow}`  | Electricity of the rest of the house of the day (kWh)                                      |

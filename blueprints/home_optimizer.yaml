@@ -108,24 +108,13 @@ blueprint:
           step: 1
           unit_of_measurement: days
           mode: box
-    stale_minutes:
-      name: Plan age warning (minutes)
-      description: >-
-        Warns when the plan in force is older than this, or the optimizer's
-        status (sensor.home_optimizer_status) has not been OK for this long:
-        the plans keep failing and the last one is followed or held.
-      default: 60
-      selector:
-        number:
-          min: 15
-          max: 720
-          step: 15
-          unit_of_measurement: min
-          mode: box
 
 # For the template triggers, which see no variables.
 trigger_variables:
-  stale_minutes: !input stale_minutes
+  # Warns when the plan in force is older than this, or the optimizer's
+  # status (sensor.home_optimizer_status) has not been OK for this long: the
+  # plans keep failing and the last one is followed or held (min).
+  stale_minutes: 60
   heat_pump: !input heat_pump_state
 
 variables:
@@ -162,7 +151,6 @@ variables:
     {% endif %}
   calibrate_days: !input calibrate_days
   notify_devices: !input notify_devices
-  stale_minutes: !input stale_minutes
   dry_run: !input dry_run
   dhw_switch: !input dhw_switch
   dhw_setpoint: !input dhw_setpoint_entity
@@ -257,7 +245,7 @@ triggers:
   - trigger: state
     entity_id: sensor.home_optimizer_status
     not_to: OK
-    for: { minutes: !input stale_minutes }
+    for: { minutes: "{{ stale_minutes }}" }
     id: plan_watchdog
   - trigger: template
     value_template: >-
