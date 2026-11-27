@@ -7,7 +7,8 @@ import pytest
 from domain.models import BoilerThermalModel
 from domain.mpc import MPCConfig, MPCInput
 from domain.physics import tank_stratification_k
-from features.boiler import BoilerThermalIdentifier, booster_active
+from features.boiler import BoilerThermalIdentifier, booster_active, saved_flow_gain
+from features.building import BuildingThermalIdentifier
 from features.cop import HeatPumpCOPIdentifier
 from features.optimizer import MPCOptimizer
 
@@ -121,13 +122,12 @@ def test_an_emptied_tank_keeps_a_little_warm_water_above_its_top_sensor():
     )
 
 
-@pytest.mark.parametrize("gain", [None, 1.3])
-def test_the_cold_layer_is_learned_from_each_runs_closed_heat_balance(gain):
+def test_the_cold_layer_is_learned_from_each_runs_closed_heat_balance():
     """Twelve runs on the model above: three rows before (longer than the
     stratification is averaged over), three rows heating at 3 kW, then idle
     rows until the loop's heat has reached the tank. The tank
-    settles mixed at its mean before the run plus the heat put in - the
-    measured heat times the calorimetric gain - so the fit recovers the
+    settles mixed at its mean before the run plus the heat put in, so the fit
+    recovers the
     layer's share and temperature. At 20 degC surroundings, with no standing
     loss to them."""
 
@@ -135,7 +135,7 @@ def test_the_cold_layer_is_learned_from_each_runs_closed_heat_balance(gain):
     time = pd.Timestamp("2026-09-01 10:00", tz="UTC")
     step = pd.Timedelta(minutes=5)
     heat_w = 3000.0
-    added_k = (gain or 1.0) * 3 * heat_w * step.total_seconds() / (200.0 * 4186.0)
+    added_k = 3 * heat_w * step.total_seconds() / (200.0 * 4186.0)
 
     for n in range(12):
         top, bottom = 30.0 + 1.5 * n, 22.0 + 1.5 * n - (n % 3)
@@ -159,9 +159,7 @@ def test_the_cold_layer_is_learned_from_each_runs_closed_heat_balance(gain):
             time += step
 
     identifier = BoilerThermalIdentifier()
-    identifier.model = replace(
-        MIXING_MODEL, ua_top_w_per_k=0.0, ua_bottom_w_per_k=0.0, calorimetric_gain=gain
-    )
+    identifier.model = replace(MIXING_MODEL, ua_top_w_per_k=0.0, ua_bottom_w_per_k=0.0)
     fraction, above_ambient_k, spread_k, _ = identifier._identify_cold_layer(
         pd.DataFrame(rows)
     )
@@ -171,11 +169,12 @@ def test_the_cold_layer_is_learned_from_each_runs_closed_heat_balance(gain):
     assert spread_k == pytest.approx(8.0, abs=1.0)
 
 
-def test_the_calorimetric_gain_is_read_where_the_tank_passes_the_previous_run():
+def test_the_flow_gain_is_read_where_the_tank_passes_the_previous_run():
     """Normal runs settling at 47.5 degC, each followed by a run heating past
-    it, there 1.15 times the heat measured going in. Below 48 degC - the
-    previous run's end plus a sensor step - warmer water may still stand above
-    the circulation, so the rise there counts for nothing, however fast."""
+    it, there 1.15 times the heat the flow sensor's reading gives going in.
+    Below 48 degC - the previous run's end plus a sensor step - warmer water
+    may still stand above the circulation, so the rise there counts for
+    nothing, however fast."""
 
     rows = []
     time = pd.Timestamp("2026-09-01 10:00", tz="UTC")
@@ -211,9 +210,7 @@ def test_the_calorimetric_gain_is_read_where_the_tank_passes_the_previous_run():
     identifier = BoilerThermalIdentifier()
     identifier.model = MIXING_MODEL
 
-    assert identifier._identify_calorimetric_gain(pd.DataFrame(rows)) == (
-        pytest.approx(1.15)
-    )
+    assert identifier._identify_flow_gain(pd.DataFrame(rows)) == (pytest.approx(1.15))
 
 
 def _excess_heat_j(model: BoilerThermalModel, bottom_after: float) -> float:
@@ -358,14 +355,13 @@ def test_heat_pump_limit_and_booster_heat_are_identified_from_booster_runs():
         }
     )
     identifier = BoilerThermalIdentifier()
-    identifier.model = replace(MIXING_MODEL, calorimetric_gain=1.1)
+    identifier.model = MIXING_MODEL
 
     # Both runs hand over at 55 degC (heat pump limit). The full run keeps warming
     # after the booster is cut out, to 61 degC - the tank's maximum, whatever the
-    # early-stopped run reached. Its heat is what the tank takes up: the
-    # calorimetric gain times what was measured.
+    # early-stopped run reached.
     assert identifier._identify_booster(df) == pytest.approx(
-        (55.0, 61.0, 2200.0, 2190.0)
+        (55.0, 61.0, 2000.0, 2190.0)
     )
     assert identifier._identify_booster(df.assign(booster_on=False)) == (
         None,
@@ -553,3 +549,73 @@ def test_the_stratification_is_averaged_from_the_last_mixing_on():
 
     assert held[5] == pytest.approx(0.5)
     assert held[-1] == pytest.approx(0.55)
+
+
+def test_the_flow_is_read_times_the_flow_gain():
+    """prepare() reads the water's flow - the sensor's reading times the
+    model's flow gain, or the one given - and the tank's heat with it."""
+
+    df = pd.DataFrame(
+        {
+            "time": pd.date_range("2026-10-05 10:00", periods=4, freq="1min", tz="UTC"),
+            "T_ambient": 20.0,
+            "T_top": 45.0,
+            "T_bottom": 45.0,
+            "state": ["Uit", "SWW", "SWW", "SWW"],
+            "flow_lpm": 19.0,
+            "T_supply": 50.0,
+            "T_return": 45.0,
+        }
+    )
+    identifier = BoilerThermalIdentifier()
+    raw_w = identifier.prepare(df)["q_in_override_w"].iloc[-1]
+    identifier.model = replace(MIXING_MODEL, flow_gain=1.1)
+
+    assert raw_w == pytest.approx(19.0 / 60.0 * 4186.0 * 5.0)
+    assert identifier.prepare(df)["q_in_override_w"].iloc[-1] == pytest.approx(
+        1.1 * raw_w
+    )
+    assert identifier.prepare(df, flow_gain=1.0)["q_in_override_w"].iloc[
+        -1
+    ] == pytest.approx(raw_w)
+
+
+def test_the_flow_gain_is_identified_on_the_sensors_own_reading(monkeypatch):
+    """Whatever gain the saved model corrects the flow by, calibrate() reads
+    the gain off the sensor's own reading - read off a corrected flow it would
+    drift to one - and then fits again on the flow it corrects."""
+
+    identifier = BoilerThermalIdentifier()
+    identifier.model = replace(MIXING_MODEL, flow_gain=1.2)
+    fitted_with = []
+
+    def fit(df, flow_gain):
+        fitted_with.append(flow_gain)
+        identifier.model = MIXING_MODEL
+
+        return df
+
+    monkeypatch.setattr(identifier, "_calibrate", fit)
+    monkeypatch.setattr(identifier, "_identify_flow_gain", lambda df: 1.1)
+
+    assert identifier.calibrate(pd.DataFrame()).flow_gain == 1.1
+    assert fitted_with == [1.0, 1.1]
+
+
+def test_the_other_models_read_the_flow_by_the_saved_gain(tmp_path):
+    """The COP's and the building's calorimetry take the boiler's flow gain
+    from where it is saved; without one, the sensor's reading."""
+
+    cop = HeatPumpCOPIdentifier(key="dhw")
+    cop.load(tmp_path)
+
+    assert saved_flow_gain(tmp_path) == cop.flow_gain == 1.0
+
+    boiler = BoilerThermalIdentifier()
+    boiler.model = replace(MIXING_MODEL, flow_gain=1.1)
+    boiler.save(tmp_path)
+    cop.load(tmp_path)
+    building = BuildingThermalIdentifier(latitude=52.0, longitude=5.0)
+    building.load(tmp_path)
+
+    assert saved_flow_gain(tmp_path) == cop.flow_gain == building.flow_gain == 1.1

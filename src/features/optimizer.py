@@ -777,8 +777,12 @@ def plan_tank(
         elif kind == "off":
             take("coast", (("off", paused), ran))
 
+            # A heating run under way hands the compressor to the tank now,
+            # no pause between (see from_zone): its stop counts only once the
+            # tank has not taken it (real plan, 28 Nov 2026 10:50: the zone
+            # off 30 minutes, then hot water as a start of its own).
             if (
-                count >= min_off
+                (count >= min_off or (k == 0 and from_zone[0]))
                 and k >= tank.idle_steps
                 and not (k == 0 and tank.compressor_busy and cooling)
                 and heat_pump_free[k]
@@ -1214,9 +1218,11 @@ class MPCOptimizer:
         in 0.15 s, a run moved a quarter in 0.01-0.3 s). Each move kept that
         makes the plan cheaper:
 
+        - each pause between two of the compressor's runs filled with the
+          floor, any day - also before the time is up (see closed);
         - each zone run's start and end moved a quarter or two, a run
-          dropped, a pause between two filled; each tank block a quarter
-          earlier, later, longer or shorter;
+          dropped; each tank block a quarter earlier, later, longer or
+          shorter;
         - each of today's tank blocks tried every half hour of the day,
           nearest first, the zone off there and through its old place or
           not, up to it or on from it or not - the tank first, last or in
@@ -1346,6 +1352,43 @@ class MPCOptimizer:
 
             return (tuple(zone), heat_pump, booster)
 
+        def fills(plan):
+            """The plan with a pause between two of the compressor's runs -
+            floor or tank, any day - filled with the floor, each in turn: a
+            stop and start the floor's heat may buy back."""
+
+            zone, heat_pump, booster = plan
+            found = runs(
+                [z or h or b for z, h, b in zip(zone, heat_pump, booster, strict=True)]
+            )
+
+            for (_, end), (start, _) in zip(found, found[1:], strict=False):
+                yield (
+                    zone[:end] + (1,) * (start - end) + zone[start:],
+                    heat_pump,
+                    booster,
+                )
+
+        def closed(plan) -> tuple:
+            """The plan with each pause that is cheaper filled (see fills),
+            whatever the time: a plan a solve stopped at its limit leaves - a
+            floor run off for half an hour after the tank and on again, a
+            start 26 ct dearer - was held as the previous plan by every solve
+            after with no time left for the moves below, which reach it late
+            on a slow host and never past today (replay, 27 Nov 2026)."""
+
+            improved = True
+
+            while improved:
+                improved = False
+
+                for candidate in fills(plan):
+                    if price(candidate) < price(plan) - 1e-9:
+                        plan, improved = candidate, True
+                        break
+
+            return plan
+
         on = self._relaxed_zone(model, solver)
         previous = repaired(
             (
@@ -1369,6 +1412,8 @@ class MPCOptimizer:
 
         if price(cheapest) == math.inf:
             return None, math.inf, False
+
+        cheapest, previous = closed(cheapest), closed(previous)
 
         def placed(plan, start, end, at) -> tuple:
             """The plan with its tank block start:end moved to begin at `at`,
@@ -1491,7 +1536,7 @@ class MPCOptimizer:
                         longer[last] = value
                         yield (zone, tuple(longer), booster)
 
-            for i, (start, end) in enumerate(found):
+            for start, end in found:
                 if day[start] != day[0]:
                     continue
 
@@ -1516,19 +1561,11 @@ class MPCOptimizer:
                 moved[start:end] = [0] * (end - start)
                 yield (tuple(moved), heat_pump, booster)
 
-                if i + 1 < len(found):
-                    gap = range(end, found[i + 1][0])
-
-                    if not any(busy[k] for k in gap):
-                        moved = list(zone)
-                        moved[end : found[i + 1][0]] = [1] * len(gap)
-                        yield (tuple(moved), heat_pump, booster)
-
         # Today's runs and blocks only: tomorrow's are planned again by the
         # replans to come, and the search spent most of its moves on them
         # (real data, 18 Nov 2026: tomorrow's block moved a quarter at a time,
         # eleven times).
-        spent = {moves.__name__: 0.0 for moves in (reshaped, relocated)}
+        spent = {moves.__name__: 0.0 for moves in (fills, reshaped, relocated)}
 
         def descended(plan, until: float, order) -> tuple:
             """The plan improved a move at a time until no move helps or
@@ -1575,7 +1612,9 @@ class MPCOptimizer:
             # tank moved first - the move that takes a slow host longest to
             # reach otherwise, behind the small ones.
             order = (
-                (reshaped, relocated) if start == previous else (relocated, reshaped)
+                (fills, reshaped, relocated)
+                if start == previous
+                else (fills, relocated, reshaped)
             )
             best = min(best, descended(start, until, order), key=price)
 
@@ -2799,12 +2838,27 @@ class MPCOptimizer:
         # off five minutes, the new start's excess heat keeping the room in
         # its band where the run held to its least did not (24 Nov 2026,
         # 14:25 and 14:40).
+        # A start the previous plan gave for now likewise, though the
+        # compressor has not taken it up yet: the thermostats the blueprint
+        # raised ask for heat, and lowered again for a quarter hour they
+        # only put the start off. Left out, each solve in the start's quarter
+        # hour put it off to the next, near ties, the status off and on again
+        # every quarter hour - the start 50 minutes late (27 Nov 2026, 05:15).
+        # Its starting cost stays: the start has not happened yet.
+        given = int(
+            bool(data.previous_space_on[:1] and data.previous_space_on[0])
+            or (
+                not data.zone_cooling
+                and bool(data.previous_tank_on[:1] and data.previous_tank_on[0])
+            )
+        )
         now_on = {
             heating: int(data.boiler_on_current),
-            running: (
+            running: max(
+                given,
                 int(data.space_on_current)
                 if data.zone_cooling
-                else initial_compressor_on
+                else initial_compressor_on,
             ),
         }
 
@@ -3421,11 +3475,11 @@ class MPCOptimizer:
 
     @property
     def _heat_w(self) -> float:
-        """The heat the compressor delivers once it is up to speed, as its
-        calorimetry measures it (W; the tank takes up _heat_at). The
-        calorimetric measurement where runs have shown it, the ODE's own fitted
-        constant otherwise - that one is an average over whole runs, including
-        their ramp, so it understates a running compressor.
+        """The heat the compressor delivers once it is up to speed (W; at an
+        outdoor temperature see _heat_at). The calorimetric measurement where
+        runs have shown it, the ODE's own fitted constant otherwise - that one
+        is an average over whole runs, including their ramp, so it understates
+        a running compressor.
         """
 
         return self.thermal_model.q_in_steady_w or self.thermal_model.q_in_nominal_w
@@ -3500,11 +3554,7 @@ class MPCOptimizer:
                 elapsed_hours, outdoor_c
             )
         else:
-            heat_w = (
-                heat_j
-                * (self.thermal_model.calorimetric_gain or 1.0)
-                / max(elapsed_hours * 3600.0, 1.0)
-            )
+            heat_w = heat_j / max(elapsed_hours * 3600.0, 1.0)
         a_d, b_d = discretize_zoh(
             *lumped_tank_state_space(
                 self.thermal_model.volume_l,
@@ -3769,7 +3819,6 @@ class MPCOptimizer:
 
         return (
             self._heat_w
-            * (self.thermal_model.calorimetric_gain or 1.0)
             * self.config.step_hours
             * 3600.0
             / (
@@ -4197,27 +4246,29 @@ class MPCOptimizer:
         # weight_temperature_slack, an unavoidable shortfall of a few
         # hundredths of a degree had the solver proving plans to a millionth
         # of one: over a minute for a plan it had found in seconds.
+        def inputs_at(k: int, heat_w: float, moved_w: float) -> np.ndarray:
+            return np.array(
+                [
+                    zone_outdoor_c[k],
+                    float(internal_gain_w[k]),
+                    float(living_gain_w[k]),
+                    float(rest_gain_w[k]),
+                    heat_w,
+                    moved_w * heat_w,
+                    float(living_air_gain_w[k]),
+                    float(living_sun_w[k]),
+                    float(rest_sun_w[k]),
+                    float(ground_c[k]),
+                ]
+            )
+
         def states_with(heat_w: float, moved_per_w: list[float]) -> list[np.ndarray]:
             state = initial
             states = [state]
 
             for k in range(num_steps - 1):
                 a_d, b_d = zone_step(k)
-                inputs = np.array(
-                    [
-                        zone_outdoor_c[k],
-                        float(internal_gain_w[k]),
-                        float(living_gain_w[k]),
-                        float(rest_gain_w[k]),
-                        heat_w,
-                        moved_per_w[k] * heat_w,
-                        float(living_air_gain_w[k]),
-                        float(living_sun_w[k]),
-                        float(rest_sun_w[k]),
-                        float(ground_c[k]),
-                    ]
-                )
-                state = a_d @ state + b_d @ inputs
+                state = a_d @ state + b_d @ inputs_at(k, heat_w, moved_per_w[k])
                 states.append(state)
 
             return states
@@ -4306,11 +4357,10 @@ class MPCOptimizer:
                     + (b_d[i, 4] + moved_per_w[k] * b_d[i, 5]) * floor_w(k)
                 )
 
-        # What a thermostat reads of the plan: an operative temperature, part
-        # air and part mass (see zone_observation). Comfort is
-        # judged on it because that is the quantity the setpoint is set in and
-        # the occupant feels, and because it is what the model was identified
-        # against.
+        # What a thermostat reads of the plan: its room's air (see
+        # zone_observation). Comfort is judged on it because that is the
+        # quantity the setpoint is set in, and because it is what the model
+        # was identified against.
         def measured(k):
             return sum(
                 float(observation[i]) * model.zone_state[k, i]
@@ -4330,17 +4380,62 @@ class MPCOptimizer:
         # where the room ends warm enough. Left at nothing, a plan let the
         # floor run down towards its end whatever the day after needs.
         # Heating only.
+        #
+        # Judged at the end itself, a room ending above its night's target
+        # made that heat worth nothing, though the house left alone cools on
+        # until the sun is up: the plan made the evening before ran the floor
+        # down and left its heat to the frost morning after, where the COP is
+        # lowest - 40-60% of the heating the day turned out to need (real
+        # data, 23-27 Nov 2026). So at dawn after the end: the house left
+        # alone through the night, the day after taken as the plan's last
+        # day at the same hours (no forecast reaches further), and the heat
+        # the plan leaves counted as far as it is still there then.
         if not cooling:
             last = num_steps - 1
             capacities = zone_heat_capacities(building)
+            a_d, b_d = zone_step(last)
+            dawn_state = a_d @ unheated[last] + b_d @ inputs_at(last, 0.0, 0.0)
+            carried = a_d
+            dawn = last
+            per_day = round(24.0 / self.config.step_hours)
+
+            # A horizon shorter than a day has no last day to borrow from.
+            for k in range(num_steps - per_day if num_steps > per_day else last, last):
+                if living_sun_w[k] + rest_sun_w[k] > 0.0:
+                    dawn = k
+                    break
+
+                a_d, b_d = zone_step(k)
+                dawn_state = a_d @ dawn_state + b_d @ inputs_at(k, 0.0, 0.0)
+                carried = a_d @ carried
+
+            # No sun in the plan's last day to tell the dawn by: at the end.
+            if dawn == last:
+                dawn_state, carried = unheated[last], np.eye(len(capacities))
+
+            # Worth what the next plan pays to make it by then: the
+            # electricity for it at dawn's COP, and for what the defrosts
+            # take back meanwhile (see defrost_w). At the end's COP alone - a
+            # milder night, its defrosts left out - a plan with a day more
+            # planned the last day's run 1.0-1.75 h longer (27 Nov 2026,
+            # -4 degC at dawn).
+            least_w = (
+                self.least_heat_w(zone_outdoor_c[dawn])
+                if self.floor_circuit_model is not None
+                else 0.0
+            ) or self._heat_w
+            model.zone_end_cop = model.space_cop[dawn] * (
+                1.0 - defrost_w[dawn] / least_w
+            )
+
             model.zone_end_heat_kwh = pyo.Var(
                 bounds=(
                     -ZONE_BOUND_MARGIN_K * float(np.sum(capacities)) / J_PER_KWH,
                     zone_heat_shortfall_j(
                         building,
-                        unheated[last],
-                        float(target_c[last]),
-                        living_fraction[last],
+                        dawn_state,
+                        float(target_c[dawn]),
+                        living_fraction[dawn],
                     )
                     / J_PER_KWH,
                 )
@@ -4348,8 +4443,11 @@ class MPCOptimizer:
             model.zone_constraints.add(
                 model.zone_end_heat_kwh
                 <= sum(
-                    float(capacities[i]) / J_PER_KWH * model.zone_rise[last, i]
+                    float(capacities[i] * carried[i, j])
+                    / J_PER_KWH
+                    * model.zone_rise[last, j]
                     for i in model.ZONE_STATES
+                    for j in model.ZONE_STATES
                 )
             )
 
@@ -4716,8 +4814,7 @@ class MPCOptimizer:
                         model.zone_constraints.add(
                             model.space_power_w[k]
                             >= at_w * on
-                            + per_w
-                            * (sign * model.q_space_w[k] - point_w * on)
+                            + per_w * (sign * model.q_space_w[k] - point_w * on)
                             + per_k * (sink_on - reference_c * on)
                             + start_w
                         )
@@ -5046,10 +5143,11 @@ class MPCOptimizer:
                 )
 
         # The heat left in the zone at the plan's end, at what heat costs the
-        # zone then: the grid's price over the horizon by its COP at the end.
+        # zone then: the grid's price over the horizon by its COP at the end,
+        # its defrosts' loss in it (see zone_end_cop).
         if hasattr(model, "zone_end_heat_kwh"):
             price = sum(import_price_eur_per_kwh) / len(import_price_eur_per_kwh)
-            objective -= price / model.space_cop[-1] * model.zone_end_heat_kwh
+            objective -= price / model.zone_end_cop * model.zone_end_heat_kwh
 
         return objective
 

@@ -1365,3 +1365,19 @@ def test_a_frosting_coil_moves_less_heat_per_turn():
     assert model.held_heat_w(10.0) == pytest.approx(
         HeatPumpCOPModel.heat_at_speed_w(line, 26.0, 10.0)
     )
+
+
+def test_the_heat_is_read_from_the_water_s_flow():
+    """The heat its flow sensor's reading times the flow gain gives (see
+    BoilerThermalModel.flow_gain): a COP of the heat the water really took."""
+
+    df = _simulate(np.random.default_rng(5), SWW_STATE, t_supply=50.0)
+    identifier = HeatPumpCOPIdentifier(key="dhw")
+    raw = identifier.prepare(df)
+    identifier.flow_gain = 1.1
+    corrected = identifier.prepare(df)
+
+    assert corrected["Q_th"].to_numpy() == pytest.approx(1.1 * raw["Q_th"].to_numpy())
+    assert corrected["COP_measured"].to_numpy() == pytest.approx(
+        1.1 * raw["COP_measured"].to_numpy()
+    )

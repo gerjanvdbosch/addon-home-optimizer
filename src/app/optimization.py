@@ -34,7 +34,7 @@ from domain.state import (
 )
 from domain.time import local_day_start, to_local_time
 from features.baseload import BaseloadForecaster
-from features.boiler import BoilerThermalIdentifier
+from features.boiler import BoilerThermalIdentifier, saved_flow_gain
 from features.building import BuildingThermalIdentifier
 from features.cop import HeatPumpCOPIdentifier
 from features.dataset import DatasetBuilder, DatasetLoader
@@ -92,6 +92,12 @@ class Optimization:
     # Whether the plan in force was solved now, and when it was (see
     # publish_status).
     STATUS_ENTITY = "sensor.home_optimizer_status"
+    # How far back the bottom sensor's coldest reading bounds the mains (see
+    # mains_c): a household empties its tank every few days, and the street's
+    # water follows the ground over weeks - the seasonal course falls ~0.4 K a
+    # week in November - so a week-old reading still holds it within the
+    # sensor's 0.5 K step.
+    MAINS_READING_DAYS = 7
 
     def __init__(
         self,
@@ -331,8 +337,17 @@ class Optimization:
             else None
         )
 
+        mains_c = self.mains_c(config.heat_pump.boiler, now)
+        day_start = local_day_start(now).astimezone(timezone.utc)
+        day_end = local_day_start(now, days=1).astimezone(timezone.utc)
+        targets_today = self.state_manager.resolve_schedule(
+            config.heat_pump.boiler.target_temperature,
+            [day_start + i * step for i in range((day_end - day_start) // step)],
+        )
+
         # The tap draws: the past weeks' own profile, held to what today has
-        # drawn up to this plan (see TapForecaster). Kept in the state to be
+        # drawn up to this plan, and what the target's draws have not drawn
+        # yet still to come (see TapForecaster). Kept in the state to be
         # looked at; no draws assumed beyond it, the assumption made before
         # it existed.
         tap = TapForecaster(self.models_path)
@@ -350,6 +365,7 @@ class Optimization:
             draws,
             steps=len(forecast_times),
             habit=self._tap_habit(state, config, tap, now),
+            target_since=self.target_since(targets_today, mains_c, now),
         )
         self.state_manager.update_prediction("tap", tap_w)
         tap_forecast = tuple(
@@ -365,17 +381,11 @@ class Optimization:
             if not boiler_on_current
             else None
         )
-        mains_c = mains_water_temperature_c(to_local_time(now).timetuple().tm_yday)
-        day_start = local_day_start(now).astimezone(timezone.utc)
-        day_end = local_day_start(now, days=1).astimezone(timezone.utc)
         # Without a DHW run in the changes loaded, run_end is only their first.
         target_temps = self.served_targets(
             target_temps,
             forecast_times,
-            self.state_manager.resolve_schedule(
-                config.heat_pump.boiler.target_temperature,
-                [day_start + i * step for i in range((day_end - day_start) // step)],
-            ),
+            targets_today,
             run_end
             if any(p.value == dhw_state for p in heat_pump_changes[0])
             else None,
@@ -812,6 +822,8 @@ class Optimization:
         began: the tank as the run found it and the heat it has put in."""
 
         boiler = BoilerThermalIdentifier()
+        # Its flow gain (see BoilerThermalModel.flow_gain).
+        boiler.load(self.models_path)
         # prepare() drops the first reading, which has no interval of its own.
         return boiler.prepare(
             self.loader.load(
@@ -901,6 +913,30 @@ class Optimization:
 
         return changes("state"), changes("frequency")
 
+    def mains_c(self, boiler: BoilerConfig, now: datetime) -> float:
+        """The mains water a draw lets into the tank (deg C): the seasonal
+        course (see physics.mains_water_temperature_c), never warmer than the
+        coldest the bottom sensor read over the last MAINS_READING_DAYS - water
+        let in at the bottom cannot be warmer than the coldest water seen
+        there. The course is the climate's; a cold spell cools the street's
+        water below it: emptied tanks read 15.5/14.5 degC against 15.7/14.6 in
+        October 2026, but 12.0-12.5 against 13.1-13.8 from 11 November on: the
+        heat above the mains 0.23 kWh short, the SoC 3 %-points low as the tank
+        emptied (26 Nov: 0 % at 22:00 with a shower still running warm)."""
+
+        seasonal_c = mains_water_temperature_c(to_local_time(now).timetuple().tm_yday)
+        lowest = self.loader.load(
+            DatasetBuilder()
+            .timeseries(
+                "bottom", boiler.bottom_temperature, interval="1d", aggregation="min"
+            )
+            .build(),
+            now - timedelta(days=self.MAINS_READING_DAYS),
+            now,
+        )["bottom"].min()
+
+        return min(seasonal_c, float(lowest)) if pd.notna(lowest) else seasonal_c
+
     @staticmethod
     def hot_water_c(
         top: list[SeriesPoint], since: datetime, mpc_config: MPCConfig
@@ -914,6 +950,28 @@ class Optimization:
         readings = [p.value for p in top if p.time + step > since]
 
         return max(readings) if readings else None
+
+    @staticmethod
+    def target_since(
+        today: Sequence[SeriesPoint], mains_c: float, now: datetime
+    ) -> datetime | None:
+        """When the last tank target window today that has begun by now
+        began - quarters with a target above the mains (see served_targets) -
+        the hot water made ready for the draws after it. `today`: the day's
+        targets per quarter hour from its local midnight. None before one."""
+
+        began = None
+
+        for previous, point in zip([None, *today], today, strict=False):
+            if point.time > now:
+                break
+
+            if point.value > mains_c and (
+                previous is None or previous.value <= mains_c
+            ):
+                began = point.time
+
+        return began
 
     @staticmethod
     def served_targets(
@@ -1901,10 +1959,7 @@ class Optimization:
         seconds = (
             heat_capacity_j_per_k
             * max(min(temperature, limit_c) - start_c, 0.0)
-            / (
-                (thermal_model.q_in_steady_w or thermal_model.q_in_nominal_w)
-                * (thermal_model.calorimetric_gain or 1.0)
-            )
+            / (thermal_model.q_in_steady_w or thermal_model.q_in_nominal_w)
         )
 
         if thermal_model.booster_heat_w and temperature > limit_c:
@@ -2679,7 +2734,7 @@ class Optimization:
         # plan's, the floor's last (or this) run's.
         settled = since is not None and now - since >= step
         flow_lpm = (
-            measured.flow[-1].value
+            measured.flow[-1].value * saved_flow_gain(self.models_path)
             if settled and measured.flow and measured.flow[-1].value > 0
             else result.zone_floor_flow_lpm[k]
             if result.zone_floor_flow_lpm
@@ -2980,7 +3035,9 @@ class Optimization:
                         else None
                     ),
                     flow_lpm=(
-                        measured.flow[-1].value if settled and measured.flow else None
+                        measured.flow[-1].value * saved_flow_gain(self.models_path)
+                        if settled and measured.flow
+                        else None
                     ),
                     minimum_c=(
                         data.zone_supply_minimum_c[k]

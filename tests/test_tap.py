@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -214,3 +215,38 @@ def test_drawn_counts_from_the_quarter_of_since():
     assert TapForecaster.drawn_j(
         prepared, datetime(2026, 10, 31, 15, 50, tzinfo=timezone.utc)
     ) == pytest.approx(2000.0 * 900.0)
+
+
+def test_a_later_shower_than_usual_is_still_to_come():
+    """The usual shower at 22:00 not drawn by 22:30, after the 18:00 target:
+    still to come today, in the shape of today's rest - not gone with its
+    quarter. Drawn early instead, at 20:00, nothing is added; tomorrow is
+    left as it is."""
+
+    def at(clock: str) -> pd.Timestamp:
+        return pd.Timestamp(f"2026-11-27 {clock}", tz=LOCAL_TIMEZONE)
+
+    forecaster = TapForecaster(Path("."))
+    # Per K above the mains, by quarter hour of the day: 22:00 and 23:00.
+    profile = pd.Series(0.0, index=range(96))
+    profile[88], profile[92] = 100.0, 50.0
+    drawn = pd.Series(0.0, index=pd.date_range(at("00:00"), at("22:15"), freq="15min"))
+    ahead = pd.date_range(at("22:30"), periods=8 * 4, freq="15min")
+    forecast = forecaster._expected_w(profile, ahead)
+    shower_w = float(
+        forecaster._expected_w(profile, pd.DatetimeIndex([at("22:00")])).iloc[0]
+    )
+
+    later = forecaster._delayed(forecast, drawn, profile, at("18:00"))
+    today = ahead < at("23:59")
+
+    # All of it at 23:00, the only quarter today's rest expects any.
+    assert later[at("23:00")] == pytest.approx(forecast[at("23:00")] + shower_w)
+    assert later[today].sum() == pytest.approx(forecast[today].sum() + shower_w)
+    np.testing.assert_allclose(later[~today], forecast[~today])
+
+    drawn[at("20:00")] = shower_w
+
+    np.testing.assert_allclose(
+        forecaster._delayed(forecast, drawn, profile, at("18:00")), forecast
+    )

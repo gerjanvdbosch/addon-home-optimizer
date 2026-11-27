@@ -22,6 +22,7 @@ from domain.mpc import MPCConfig, MPCInput, MPCResult
 from domain.physics import (
     CP_WATER_J_PER_KG_K,
     RHO_WATER_KG_PER_L,
+    ZONE_SLAB_STATES,
     floor_circuit_conductance_w_per_k,
     lumped_tank_state_space,
     mains_water_temperature_c,
@@ -976,9 +977,6 @@ BUILDING_MODEL = BuildingThermalModel(
     c_air_j_per_k=2.5e6,
     c_mass_j_per_k=37.5e6,
     a_eff_m2=9.0,
-    # A pure air sensor, so the plans these tests check are judged on the air
-    # node exactly; the operative reading has its own test.
-    sensor_mass_fraction=0.0,
     internal_gain_fraction=1.0,
     # Both rooms alike and closely coupled: these tests are about the plan,
     # not how the zone divides.
@@ -1245,6 +1243,131 @@ def test_a_run_under_way_never_pauses_for_a_single_quarter(pause, holds):
     assert (status == TerminationCondition.optimal) == holds, status
 
 
+@pytest.mark.parametrize(("pause", "holds"), [(0, True), (1, False), (2, True)])
+def test_a_given_start_is_never_put_off_a_single_quarter(pause, holds):
+    """A start the previous plan gave for now, the compressor not running
+    yet, is started now or put off as long as any stop: put off a quarter
+    hour at each solve, the start came 50 minutes late (27 Nov 2026)."""
+
+    num_steps = len(SOLAR_FORECAST_W)
+    data = replace(_zone_input(), previous_space_on=(1,) * 4 + (0,) * (num_steps - 4))
+    model = MPCOptimizer(
+        THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL, building_model=BUILDING_MODEL
+    )._build_model(data)
+    runs = [0] * pause + [1] * 4
+
+    for k in model.K:
+        model.boiler_on[k].fix(0)
+        model.space_on[k].fix(runs[k] if k < len(runs) else 0)
+
+    solver = Highs()
+    solver.config.load_solution = False
+    status = solver.solve(model).termination_condition
+
+    assert (status == TerminationCondition.optimal) == holds, status
+
+
+def test_a_pause_is_filled_where_cheaper_with_no_time_left():
+    """A plan with a floor run off for half an hour and on again - what a
+    solve stopped at its time limit can hand on (27 Nov 2026) - comes out of
+    the search filled where that is cheaper than the start, though no time
+    is left for its moves."""
+
+    num_steps = len(SOLAR_FORECAST_W)
+    paused = (1,) * 4 + (0,) * 2 + (1,) * 4 + (0,) * (num_steps - 10)
+    filled = (1,) * 10 + (0,) * (num_steps - 10)
+    off = (0,) * num_steps
+    data = replace(_zone_input(), previous_space_on=paused, previous_tank_on=off)
+    optimizer = MPCOptimizer(
+        THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL, building_model=BUILDING_MODEL
+    )
+    tank = optimizer._tank_setting(data)
+    filled_cost = optimizer._held_result(data, tank, (filled, off, off)).objective_value
+    paused_cost = optimizer._held_result(data, tank, (paused, off, off)).objective_value
+
+    assert filled_cost < paused_cost
+
+    plan, cost, held = optimizer._search(
+        data, tank, time.monotonic(), (paused, off, off)
+    )
+
+    assert plan is not None
+    assert held and plan[0] == filled
+    assert cost == pytest.approx(filled_cost)
+
+
+@pytest.mark.parametrize("sun", [False, True])
+def test_the_heat_left_at_the_end_counts_for_the_night_after(sun):
+    """The heat a plan leaves at its end is worth what the house, left alone,
+    falls short of by dawn after it - not only of the target at the end:
+    judged at the end, a room ending warm enough made it worth nothing, and
+    the evening's plan ran the floor down into the frost morning after (real
+    data, 23-27 Nov 2026). The night borrows the plan's last day's hours;
+    without sun to tell its dawn by, the end itself."""
+
+    num_steps = 24  # two days of two hours
+    target = [10.0] * num_steps
+    target[16] = 20.0  # the last day's dawn
+    sun_w = [0.0] * num_steps
+
+    if sun:
+        sun_w[4:8] = sun_w[16:20] = [500.0] * 4
+
+    data = _zone_input(
+        solar_forecast_w=[0.0] * num_steps,
+        target_temperature_top=(10.0,) * num_steps,
+        outdoor_temperature_forecast=(0.0,) * num_steps,
+        zone_state=_zone_state(20.5, 21.0),
+        zone_target_temperature=tuple(target),
+        zone_minimum_temperature=tuple(target),
+        zone_internal_gain_w=(0.0,) * num_steps,
+        zone_living_sun_w=tuple(sun_w),
+        zone_rest_sun_w=(0.0,) * num_steps,
+    )
+    model = MPCOptimizer(
+        THERMAL_MODEL,
+        MPCConfig(step_hours=2.0),
+        cop_model=COP_MODEL,
+        building_model=BUILDING_MODEL,
+    )._build_model(data)
+
+    assert (model.zone_end_heat_kwh.ub > 0.0) == sun
+
+
+@pytest.mark.parametrize("defrosts", [False, True])
+def test_the_heat_left_at_the_end_is_worth_its_defrosts_too(defrosts):
+    """Heat left in the floor saves the next plan the electricity for it and
+    for what the defrosts take back from the floor meanwhile: priced at the
+    compressor's COP alone, the heat was worth some 20% too little in the
+    frost (27 Nov 2026)."""
+
+    space_cop_model = (
+        replace(
+            COP_MODEL,
+            defrost_max_rate_per_h=1.3,
+            defrost_half_outdoor_c=2.0,
+            defrost_width_k=1.0,
+            defrost_heat_j=0.5 * 3.6e6,
+        )
+        if defrosts
+        else COP_MODEL
+    )
+    num_steps = len(SOLAR_FORECAST_W)
+    model = MPCOptimizer(
+        THERMAL_MODEL,
+        MPCConfig(),
+        cop_model=COP_MODEL,
+        building_model=BUILDING_MODEL,
+        space_cop_model=space_cop_model,
+    )._build_model(_zone_input(outdoor_temperature_forecast=(-3.0,) * num_steps))
+    cop = model.space_cop[-1]
+
+    if defrosts:
+        assert model.zone_end_cop < cop
+    else:
+        assert model.zone_end_cop == pytest.approx(cop)
+
+
 def test_both_demands_are_served_in_one_compressor_start():
     """The point of counting compressor starts rather than boiler starts.
 
@@ -1447,6 +1570,36 @@ def test_a_tank_handed_the_compressor_by_the_zone_carries_no_ramp():
     assert started.heat_pump_w[first[1]] == pytest.approx(
         tank.ramp[first[1]] * tank.heat_w[first[1]]
     )
+
+
+def test_a_zone_run_under_way_hands_the_compressor_to_the_tank_now():
+    """A floor run under way that stops now hands the compressor to the tank
+    in the same step, without its ramp, rather than pausing it the minimum
+    off time for a start of its own (real plan, 28 Nov 2026 10:50); a block
+    a quarter hour later stays a pause for nothing."""
+
+    num_steps = len(SOLAR_FORECAST_W)
+    target = [10.0] * num_steps
+    target[4] = 45.0
+    tank = MPCOptimizer(
+        THERMAL_MODEL,
+        MPCConfig(),
+        cop_model=replace(COP_MODEL, start_ramp_seconds=875.0),
+        building_model=BUILDING_MODEL,
+    )._tank_setting(
+        _make_input(
+            solar_forecast_w=[0.0] * num_steps,
+            target_temperature_top=tuple(target),
+            space_on_current=True,
+            space_elapsed_hours=2.0,
+            idle_elapsed_hours=5.0,
+        )
+    )
+    heated = [int(w > 0) for w in plan_tank(tank).heat_pump_w]
+
+    assert tank.compressor_busy
+    assert heated[0] == 1
+    assert plan_tank(tank).heat_pump_w[0] == pytest.approx(tank.heat_w[0])
 
 
 def test_a_zone_run_handed_over_by_the_tank_takes_the_loops_heat():
@@ -1654,37 +1807,6 @@ def test_solar_gain_displaces_heating_in_the_two_node_zone():
     assert sum(sunny.space_heat_w) < sum(dark.space_heat_w)
 
 
-def test_comfort_is_judged_on_what_the_thermostat_reads():
-    """A wall thermostat reads part mass, so warm air over a cold floor reads
-    colder than the air - and that reading is what the plan is held to and
-    reports, not the air node.
-    """
-
-    data = _zone_input(
-        zone_state=_zone_state(22.0, 16.0),
-        zone_target_temperature=(20.0,) * len(SOLAR_FORECAST_W),
-    )
-
-    def solve(building):
-        return MPCOptimizer(
-            THERMAL_MODEL,
-            MPCConfig(),
-            cop_model=COP_MODEL,
-            building_model=building,
-        ).solve(data)
-
-    air_only = solve(BUILDING_MODEL)
-    operative = solve(replace(BUILDING_MODEL, sensor_mass_fraction=0.5))
-
-    # Half air, half mass against the air node alone.
-    assert air_only.zone_temperatures[0] == pytest.approx(22.0)
-    assert operative.zone_temperatures[0] == pytest.approx(19.0)
-    # A reading this far below target is worth heat, and never less of it than
-    # the same zone judged on its warmer air.
-    assert sum(operative.space_heat_w) >= sum(air_only.space_heat_w) - 1e-6
-    assert sum(operative.space_heat_w) > 0.0
-
-
 def test_a_run_delivers_less_heat_in_the_step_it_starts_in():
     """A compressor takes minutes to reach full output, so the step it starts
     in carries only part of it - and the steps after it carry all of it."""
@@ -1741,7 +1863,6 @@ def test_a_higher_ceiling_buffers_the_sun_in_the_floor_and_the_ceiling_bends():
         c_air_j_per_k=2.6e6,
         c_mass_j_per_k=35.0e6,
         a_eff_m2=3.0,
-        sensor_mass_fraction=0.5,
         internal_gain_fraction=0.6,
         a_eff_rest_m2=0.0,
         ua_rooms_w_per_k=500.0,
@@ -1796,7 +1917,6 @@ TWO_NODE = BuildingThermalModel(
     c_air_j_per_k=2.6e6,
     c_mass_j_per_k=35.0e6,
     a_eff_m2=3.0,
-    sensor_mass_fraction=0.5,
     internal_gain_fraction=0.6,
     # Both rooms alike and closely coupled: these tests are about the plan,
     # not how the zone divides.
@@ -1895,6 +2015,8 @@ HEATING = FloorCircuitModel(
 
 
 def _heat(space_cop_model=COP_MODEL):
+    # The slabs settled above the air by the air's loss over ua_air_mass:
+    # (80 W/K x 15.1 K - 90 W) / 650 W/K = 1.7 K at 5 degC outdoors.
     return MPCOptimizer(
         THERMAL_MODEL,
         MPCConfig(),
@@ -1902,7 +2024,7 @@ def _heat(space_cop_model=COP_MODEL):
         building_model=TWO_NODE,
         floor_circuit_model=HEATING,
         space_cop_model=space_cop_model,
-    ).solve(_cold_day(steps=48))
+    ).solve(_cold_day(steps=48, zone_state=_zone_state(20.1, 21.8)))
 
 
 def test_a_plan_takes_the_envelope_of_each_step():
@@ -2522,7 +2644,9 @@ def _mild_day(below_k: float, sun_w: float = 0.0, weight: float = 0.5):
     data = _cold_day(
         steps,
         outdoor_temperature_forecast=(12.0,) * steps,
-        zone_state=_zone_state(19.6, 19.8),
+        # The slabs settled above the air by the air's loss over ua_air_mass:
+        # (80 W/K x 7.6 K - 90 W) / 650 W/K = 0.8 K.
+        zone_state=_zone_state(19.6, 20.4),
         zone_minimum_temperature=tuple(target - below_k),
         zone_living_gain_w=tuple(np.where((hour >= 10.0) & (hour < 16.0), sun_w, 0.0)),
     )
@@ -2584,7 +2708,6 @@ def test_a_warm_house_is_not_heated():
         c_air_j_per_k=18.8e6,
         c_mass_j_per_k=40.7e6,
         a_eff_m2=3.0,
-        sensor_mass_fraction=0.5,
         internal_gain_fraction=0.6,
         a_eff_rest_m2=1.6,
         ua_rooms_w_per_k=1.0,
@@ -2636,7 +2759,11 @@ def test_cooling_is_free_below_its_target_and_priced_above():
             space_cop_model=replace(COP_MODEL, cooling=True),
         ).solve(
             _hot_day(
-                zone_state=_zone_state(25.0, 24.5),
+                # The slabs a degree below the air, a little more than the
+                # air's gain over ua_air_mass ((80 W/K x 5 K + 90 W) / 650
+                # W/K = 0.75 K): the air at the ceiling stays there from the
+                # first quarter, before any cooling has reached it.
+                zone_state=_zone_state(25.0, 24.0),
                 zone_target_temperature=(23.0,) * HOT_DAY_STEPS,
                 zone_minimum_temperature=(20.0,) * HOT_DAY_STEPS,
                 zone_maximum_temperature=(25.0,) * HOT_DAY_STEPS,
@@ -3040,10 +3167,10 @@ def test_a_run_under_way_is_traced_by_the_same_heat_from_its_start():
 
 
 def test_a_run_under_way_is_traced_by_its_measured_heat_where_there_is_one():
-    """The heat its calorimetry measured, times the calorimetric gain, in place
-    of the plan's ramp: 7 kW for half an hour, over the tank's own loss."""
+    """The heat its calorimetry measured in place of the plan's ramp: 7 kW for
+    half an hour, over the tank's own loss."""
 
-    model = replace(STARTING_MODEL, calorimetric_gain=1.1)
+    model = STARTING_MODEL
     optimizer = MPCOptimizer(model, MPCConfig())
     data = _make_input(
         boiler_on_current=True,
@@ -3059,7 +3186,7 @@ def test_a_run_under_way_is_traced_by_its_measured_heat_where_there_is_one():
     )
 
     assert optimizer.run_temperature(data, 0.5, 7000.0 * 1800.0) == pytest.approx(
-        a_d[0, 0] * 34.0 + b_d[0, 0] * 20.0 + b_d[0, 1] * 7000.0 * 1.1
+        a_d[0, 0] * 34.0 + b_d[0, 0] * 20.0 + b_d[0, 1] * 7000.0
     )
     assert optimizer.run_temperature(data, 0.0, 0.0) == pytest.approx(34.0)
 
@@ -3212,20 +3339,22 @@ def test_a_cooling_run_takes_its_ramp_from_the_floor_in_the_step_it_starts():
 
     a_d, b_d = discretize_zoh(*zone_state_space(TWO_NODE), 900.0)
 
-    def zone_after(floor_w: float) -> float:
+    # The floor's heat enters the slabs: one quarter on, the living room's
+    # slab shows it, its air barely yet.
+    def slab_after(floor_w: float) -> float:
         state = a_d @ np.array(data.zone_state) + b_d @ np.array(
             [30.0, 150.0, 0.0, 0.0, floor_w, 0.0, 0.0, 0.0, 0.0, 0.0]
         )
 
-        return float(zone_observation(TWO_NODE) @ state)
+        return float(state[ZONE_SLAB_STATES[0]])
 
     heat_w = result.space_heat_w[0]
     share = 1.0 - ramp_s / (2.0 * 900.0)
 
-    assert result.zone_temperatures[1] == pytest.approx(
-        zone_after(share * heat_w), abs=1e-4
+    assert result.zone_mass_temperatures[1] == pytest.approx(
+        slab_after(share * heat_w), abs=1e-4
     )
-    assert abs(zone_after(heat_w) - zone_after(share * heat_w)) > 1e-2
+    assert abs(slab_after(heat_w) - slab_after(share * heat_w)) > 1e-2
 
 
 def test_a_day_is_cooled_before_its_hot_water():
@@ -3235,7 +3364,9 @@ def test_a_day_is_cooled_before_its_hot_water():
 
     half = HOT_DAY_STEPS // 2
     target = [10.0] * HOT_DAY_STEPS
-    target[half - 1] = 45.0
+    # Late enough for the tank to be heated after the day's cooling - which
+    # would otherwise run a quarter past the tank's start.
+    target[3 * HOT_DAY_STEPS // 4] = 45.0
     result = _cool(
         _hot_day(
             target_temperature_top=tuple(target),
@@ -3683,7 +3814,10 @@ def test_heat_left_in_the_floor_at_the_end_is_worth_what_it_saves(monkeypatch):
         ).solve(
             _cold_day(
                 steps=steps,
-                zone_state=_zone_state(18.3, 18.3),
+                outdoor_temperature_forecast=(12.0,) * steps,
+                # The slabs settled above the air by the air's loss over
+                # ua_air_mass: (80 W/K x 6.3 K - 90 W) / 650 W/K = 0.6 K.
+                zone_state=_zone_state(18.3, 18.9),
                 zone_target_temperature=tuple(target),
                 zone_minimum_temperature=(18.0,) * steps,
             )

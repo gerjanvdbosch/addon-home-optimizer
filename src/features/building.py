@@ -64,6 +64,7 @@ from domain.physics import (
 )
 from domain.sensors import Aggregation, FillMethod, SensorReference
 from domain.time import LOCAL_TIMEZONE, to_local_time
+from features.boiler import defrost_active, saved_flow_gain
 from features.dataset import DatasetBuilder
 from features.identifier import SystemIdentifier
 from features.metrics import mean_absolute_error, r2_score, root_mean_squared_error
@@ -332,6 +333,20 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
     # a fortnight after it (21 Aug - 16 Oct: 0.39 people wrong over a day
     # against 0.27 from three weeks, 0.27 from four).
     HABIT_HISTORY_DAYS = 21
+    # The span the filter's corrections are averaged over within a day before
+    # their median over the days is taken (see room_heat_habit): the
+    # thermostat reports every 30-60 minutes, so most quarter hours carry
+    # the small correction of a step without a report and a few the large
+    # one of the report that catches up. Their median per quarter hour left
+    # the catching up out - the living room gained 69 W by it from midnight
+    # to 07 h, 40 W averaged over two hours (27 Nov 2026) - and put the 07:00
+    # reading of a plan made at 22 h 0.05 K too warm (rmse 0.16 K, 54
+    # evenings, 5 Oct - 27 Nov 2026), 0.13 K in frost; averaged over two
+    # hours 0.04 K (0.14 K) and 0.10 K, and by day as good (living 0.101
+    # against 0.100 K off over 4 h, 0.141 over 12 h; the rest a little
+    # better). Heat adds up, so its mean over the hours is what carries on;
+    # the median over days still lets one odd day go.
+    HABIT_SPAN = timedelta(hours=2)
 
     # The zone sensors report on a 0.01 K grid - verified against 30 days of
     # raw readings, which sit on it exactly and do not fit a coarser one. A
@@ -430,18 +445,6 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
     # hides (0.214 to 0.221 K over the week): another cause, not this one.
     MAX_APERTURE_FRACTION = 0.6
 
-    # A wall thermostat exchanges longwave radiation with the surfaces around
-    # it, so it reads an operative temperature between the room and the floor
-    # rather than the room alone (see BuildingThermalModel.sensor_mass_fraction).
-    # 0.5 is the textbook average in still air, and the ceiling here: the sensor
-    # sits in moving room air, so it cannot follow a surface more closely than
-    # evenly. Not yet settled by the data: 0 on either half of July-October,
-    # the 0.5 ceiling on August-September alone, 0.28 on July-September. Held
-    # at 0 instead (Oct 2026), the room capacity went to its bound to make up
-    # for it, so it stays fitted.
-    MAX_SENSOR_MASS_FRACTION = 0.5
-    INITIAL_SENSOR_MASS_FRACTION = 0.25
-
     # An unmodelled heat flow can enter any node: a room through ventilation,
     # a stove or a visitor - one room's window, not the other's - the slabs
     # through a calorimeter that reads somewhat off. Each room's sun and the
@@ -473,6 +476,10 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
     # 220 against 201 W, 2-12 Nov 237 against 202 W), and as much at 0.2 or
     # 0.5 K.
     WATER_READING_K = 0.3
+    # The supply's and return's grid (K; every raw reading Oct-Nov 2026 lies on
+    # it): a rise of a grid step is the least warming of the loops' water the
+    # sensors show (see _water_reading).
+    WATER_SENSOR_RESOLUTION_K = 0.5
     THERMOSTAT_RECOVERY_SECONDS = 20 * 60.0
 
     # Home Assistant's hvac mode of a room thermostat that has closed its
@@ -647,6 +654,9 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         super().__init__()
         self.latitude = latitude
         self.longitude = longitude
+        # The water's flow per L/min its sensor reads (see
+        # BoilerThermalModel.flow_gain); set by load().
+        self.flow_gain = 1.0
         # Overwritten by dataset() from ClimateConfig once available; the
         # defaults only keep prepare()/calibrate() callable on their own.
         self.volume_m3: float = 0.0
@@ -877,7 +887,6 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         "c_air_j_per_k",
         "c_mass_j_per_k",
         "a_eff_m2",
-        "sensor_mass_fraction",
         "internal_gain_fraction",
         "a_eff_rest_m2",
         "ua_rooms_w_per_k",
@@ -909,7 +918,6 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
                 model.c_air_j_per_k,
                 model.c_mass_j_per_k,
                 model.a_eff_m2,
-                model.sensor_mass_fraction,
                 model.internal_gain_fraction,
                 model.a_eff_rest_m2,
                 model.ua_rooms_w_per_k,
@@ -963,24 +971,23 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             c_air_j_per_k=float(x[2]),
             c_mass_j_per_k=float(x[3]),
             a_eff_m2=float(x[4]),
-            sensor_mass_fraction=float(x[5]),
-            internal_gain_fraction=float(x[6]),
-            a_eff_rest_m2=float(x[7]),
-            ua_rooms_w_per_k=float(x[8]),
-            living_envelope_fraction=float(x[9]),
+            internal_gain_fraction=float(x[5]),
+            a_eff_rest_m2=float(x[6]),
+            ua_rooms_w_per_k=float(x[7]),
+            living_envelope_fraction=float(x[8]),
             living_area_fraction=self.living_area_fraction,
-            closed_shutter_gain_fraction=float(x[10]),
+            closed_shutter_gain_fraction=float(x[9]),
             pv_power_per_irradiance_m2=self.pv_power_per_irradiance_m2,
-            extension_east_depth_ratio=float(x[11]),
-            extension_west_depth_ratio=float(x[12]),
-            ua_ceiling_w_per_k=float(x[13]),
-            asleep_in_rest_fraction=float(x[14]),
-            ua_window_w_per_k=float(x[15]),
-            window_half_day_c=float(x[16]),
-            window_spread_k=float(x[17]),
-            window_open_hour=float(x[18]),
-            window_close_hour=float(x[19]),
-            window_hour_spread_h=float(x[20]),
+            extension_east_depth_ratio=float(x[10]),
+            extension_west_depth_ratio=float(x[11]),
+            ua_ceiling_w_per_k=float(x[12]),
+            asleep_in_rest_fraction=float(x[13]),
+            ua_window_w_per_k=float(x[14]),
+            window_half_day_c=float(x[15]),
+            window_spread_k=float(x[16]),
+            window_open_hour=float(x[17]),
+            window_close_hour=float(x[18]),
+            window_hour_spread_h=float(x[19]),
             asleep_from_hour=self.sleep[0],
             asleep_until_hour=self.sleep[1],
             asleep_spread_h=self.sleep[2],
@@ -989,17 +996,18 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             weekend_asleep_until_hour=self.sleep[5],
             screed_capacity_j_per_k=self.screed[0],
             screed_to_slab_w_per_k=self.screed[1],
-            screed_layer_w_per_k=float(x[21]),
-            awake_in_living_fraction=float(x[22]),
-            ua_living_air_w_per_k=float(x[23]),
+            screed_layer_w_per_k=float(x[20]),
+            awake_in_living_fraction=float(x[21]),
+            ua_living_air_w_per_k=float(x[22]),
             c_living_air_j_per_k=self.living_air_capacity_j_per_k,
-            horizon_east_deg=float(x[24]),
-            horizon_west_deg=float(x[25]),
+            horizon_east_deg=float(x[23]),
+            horizon_west_deg=float(x[24]),
             ua_ground_w_per_k=self.ua_ground_w_per_k,
         )
 
     def load(self, path) -> None:
         super().load(path)
+        self.flow_gain = saved_flow_gain(path)
 
         # A model saved before the zone had two rooms, or before shut shutters
         # passed heat, lacks parameters: as good as none until recalibrated.
@@ -1398,6 +1406,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             for name in ("T_supply", "T_return", "flow_lpm")
         )
         flow = np.nan_to_num(np.where(state != self.states.off, flow, 0.0))
+        flow = flow * self.flow_gain
 
         # Heat only reaches the floor circuit while the heat pump is actually
         # serving the space; during SWW the same flow goes to the tank instead.
@@ -1911,7 +1920,6 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
                 0.0,
                 0.0,
                 0.0,
-                0.0,
                 self.MIN_UA_ROOMS_W_PER_K,
                 0.0,
                 0.0,
@@ -1942,7 +1950,6 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
                 max(self.MAX_AIR_CAPACITY_J_PER_M2_K * floor_m2, air_capacity),
                 self.MAX_C_MASS_J_PER_M2_K * floor_m2,
                 max_aperture,
-                self.MAX_SENSOR_MASS_FRACTION,
                 1.0,
                 max_rest_aperture,
                 self.MAX_UA_ROOMS_W_PER_K,
@@ -1974,7 +1981,6 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
                 self.INITIAL_AIR_CAPACITY_J_PER_M2_K * floor_m2,
                 self.INITIAL_C_MASS_J_PER_M2_K * floor_m2,
                 self.INITIAL_APERTURE_FRACTION * max_aperture,
-                self.INITIAL_SENSOR_MASS_FRACTION,
                 self.INITIAL_INTERNAL_GAIN_FRACTION,
                 self.INITIAL_APERTURE_FRACTION * max_rest_aperture,
                 self.INITIAL_UA_ROOMS_W_PER_K,
@@ -2001,18 +2007,18 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         )
 
         # Configured extensions are held (see self.extensions).
-        for index, side in ((11, "east"), (12, "west")):
+        for index, side in ((10, "east"), (11, "west")):
             if side in self.extensions:
                 lower[index] = upper[index] = self.extensions[side]
 
         # A horizon the data does not show is held open (see _horizon_scan).
-        for index, seen in zip((24, 25), self.horizon_seen, strict=True):
+        for index, seen in zip((23, 24), self.horizon_seen, strict=True):
             if not seen:
                 lower[index] = upper[index] = 0.0
 
         # No screed, no halves to it.
         if not self.screed[0]:
-            lower[21] = upper[21] = 0.0
+            lower[20] = upper[20] = 0.0
 
         return lower, np.clip(initial, lower, upper), upper
 
@@ -2113,7 +2119,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             x, _ = self._fit(train_df, plan)
             angles = self._horizon_scan(x, train_df, plan, f_scale)
             self.horizon_seen = (angles[0] > 0.0, angles[1] > 0.0)
-            x[[24, 25]] = angles
+            x[[23, 24]] = angles
             x, std_errors = self._fit(train_df, plan, (x, f_scale))
             self.model = self._model_from_parameters(x)
 
@@ -2622,8 +2628,9 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         """What each room gained or lost beyond the model - windows opened, a
         shower's warmth - per local quarter hour of the day (W; index the
         minute of the day, a column a room): the median over the frame's
-        HABIT_HISTORY_DAYS up to now, the floor's runs left out - its own
-        error is not a habit, and a plan decides its runs (see forecast())."""
+        HABIT_HISTORY_DAYS up to now of its mean over the HABIT_SPAN around
+        it, the floor's runs left out - its own error is not a habit, and a
+        plan decides its runs (see forecast())."""
 
         model = self.get_model()
         prepared = self.prepare(df)
@@ -2647,9 +2654,19 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         usable[0] = False
         local = prepared["time"].map(to_local_time)
         minute = local.map(lambda t: t.hour * 60 + t.minute).to_numpy()
+        spanned = (
+            pd.DataFrame(
+                np.where(usable[:, None], unexplained, np.nan),
+                columns=["living", "rest"],
+                index=pd.DatetimeIndex(prepared["time"]),
+            )
+            .rolling(self.HABIT_SPAN, center=True)
+            .mean()
+            .to_numpy()
+        )
 
         return (
-            pd.DataFrame(unexplained[usable], columns=["living", "rest"])
+            pd.DataFrame(spanned[usable], columns=["living", "rest"])
             .groupby(minute[usable])
             .median()
             .reindex(range(0, 24 * 60, 15), fill_value=0.0)
@@ -2810,7 +2827,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         )
         angles = [0.0, 0.0]
 
-        for side, index in enumerate((24, 25)):
+        for side, index in enumerate((23, 24)):
             points = np.repeat(x[None], len(grid), axis=0)
             points[:, index] = grid
             # least_squares' soft_l1 (see _fit) up to a constant factor, per
@@ -2927,7 +2944,47 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         floors under them by the water under each (see physics.zone_floor).
         NaN off a run and before the compressor settled (see
         HeatPumpCOPIdentifier.STARTUP), where the heat says nothing of the
-        floor, and without the pipes' UA.
+        floor, once the screed between the pipes settled (see
+        FloorCircuitIdentifier.SCREED_SETTLE), in a step with a defrost or
+        whose water still warms, and without the pipes' UA.
+
+        Q = G (supply - screed) holds while the loops' water keeps its
+        temperature: while it still warms - the run's warm-up of the standing
+        loop water, again after a defrost cooled it - part of the heat stays
+        in the water, and the reading falls under the screed. Over Sep-Nov
+        2026 the steps whose mean water ((supply + return) / 2) rose 3-6 K/h
+        read 0.42 K under the rooms' estimate, those under 0.5 K/h 0.12 over;
+        a run begun 29 Nov 14:11 with a defrost at 14:22 read 1.3 and 0.7 K
+        under it in the two quarter hours after, and the slab estimate fell
+        0.32 K while the floor was heated. Left out where that mean rose a
+        sensor step (see WATER_SENSOR_RESOLUTION_K) or more between the
+        step's first and last sample, the heat over the next hour in runs
+        predicts 254 against 281 W off, the steps of the slab estimate in
+        runs over 0.2 K are 5 against 9 (2 against 7 down), frost nights
+        alike; a quarter or half of a step left out alike (250-255 W), the
+        loops' water as a capacity fitted (147 kJ/K, ~35 l) put back only
+        half of 29 Nov's fall.
+
+        A defrost cools the loops' water through the outdoor coil while the
+        compressor stands, so the step's mean supply and heat no longer hold
+        a steady exchange with the screed: such steps read 0.30 K over the
+        rooms' estimate (66, Sep-Nov 2026), and the first defrost of a run
+        put the slab 0.26 K up for a quarter hour (28 Nov 06:45). Left out,
+        the heat over the next hour in runs predicts as well (202 against
+        199 W off) and frost nights come out 0.02 K less warm.
+
+        Past that settling the water sees the screed by the pipes, warmer
+        than the pipe half the model holds as one temperature, and the
+        circuit's one UA reads it higher still: against the rooms' own
+        estimate of the half, the reading went from 0.06 K under it in a
+        run's first hour to 0.17 K over it after one, 0.21 after two and
+        0.34 after three hours (no defrost near, Oct-Nov 2026). The plan
+        started from that floor, and the long frost runs left it 0.3-0.5 K
+        warm: a plan made at 22 h put 07:00 0.17 K too warm on frost nights
+        (rmse 0.22 K, 11 nights to 27 Nov 2026), 0.13 K (0.17 K) read only
+        until the screed settled, as before on mild ones. The heat over the
+        next hour in a run, predicted from it, came out 219 W off against
+        191 W read throughout.
 
         Settled counts from the latest a run can have begun: a step's state
         is the one at its end (see prepare), so a run begins within the
@@ -2939,8 +2996,9 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         such quarter hours from off read 0.20 K low, the next ones 0.04 K
         high)."""
 
-        # Here, not at the top: see validate().
+        # Here, not at the top: see validate(); the floor's imports this module.
         from features.cop import HeatPumpCOPIdentifier
+        from features.floor import FloorCircuitIdentifier
 
         living = floor_living_fraction(
             prepared["floor_open_living"],
@@ -2970,11 +3028,24 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             (samples.shape[1] - held + 1) / samples.shape[1]
         )
         start = began.where(running).groupby(run).transform("first")
+        since = prepared["time"] - start
+        water_mean = (
+            sum(
+                self._samples(prepared, name)
+                .apply(pd.to_numeric, errors="coerce")
+                .to_numpy(dtype=float)
+                for name in ("T_supply", "T_return")
+            )
+            / 2.0
+        )
+        warming = water_mean[:, -1] - water_mean[:, 0]
         settled = (
             running
-            & (prepared["time"] - start >= HeatPumpCOPIdentifier.STARTUP)
+            & (since >= HeatPumpCOPIdentifier.STARTUP)
+            & (since < FloorCircuitIdentifier.SCREED_SETTLE)
+            & ~defrost_active(prepared)
             & (prepared["Q_floor_w"] != 0.0)
-        ).to_numpy()
+        ).to_numpy() & ~(warming >= self.WATER_SENSOR_RESOLUTION_K)
         conductance = floor_loops_conductance_w_per_k(
             pipe_ua_w_per_k,
             (prepared["floor_open_living"] + prepared["floor_open_rest"])
@@ -3757,6 +3828,14 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             # What the household draws, to check its trackers against (see
             # STUCK_TRACKER_SIGNIFICANCE).
             ("tank_bottom_c", self.tank_bottom_sensor, "mean", "previous"),
+            # The share of the step the outdoor unit defrosts, where it reports
+            # it: the water then reads nothing of the screed (see
+            # _water_reading).
+            *(
+                [("defrost", config.heat_pump.defrost, "mean", "previous")]
+                if config.heat_pump.defrost is not None
+                else []
+            ),
         ]
 
         # Cover position is an event-driven state - it only changes when a

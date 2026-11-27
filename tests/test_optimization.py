@@ -14,6 +14,7 @@ from app.state import StateManager
 from domain.config import BoilerConfig, HeatPumpStates, LegionellaConfig, PricesConfig
 from domain.models import BoilerThermalModel, HeatPumpCOPModel
 from domain.mpc import MPCConfig, MPCInput, MPCResult
+from domain.physics import mains_water_temperature_c
 from domain.sensors import SensorReference
 from domain.state import Plan, SeriesPoint, State, ZoneHabit
 from domain.time import local_day_start, to_local_time
@@ -518,6 +519,31 @@ class _DailyMaxLoader:
         return self.frame
 
 
+@pytest.mark.parametrize("coldest, expected", [(5.0, 5.0), (30.0, None), (None, None)])
+def test_the_mains_is_never_warmer_than_the_coldest_bottom_reading(coldest, expected):
+    optimization = Optimization(
+        loader=_DailyMaxLoader(  # type: ignore[arg-type]
+            pd.DataFrame({"time": [NOW], "bottom": [coldest]}, dtype=object)
+        ),
+        state_manager=None,  # type: ignore[arg-type]
+        config_repository=None,  # type: ignore[arg-type]
+        models_path=Path("."),
+        home_assistant=_RecordingHomeAssistant(),  # type: ignore[arg-type]
+    )
+    boiler = BoilerConfig.model_validate(
+        {
+            "setpoint": "sensor.setpoint",
+            "top_temperature": "sensor.top",
+            "bottom_temperature": "sensor.bottom",
+            "ambient_temperature": "sensor.ambient",
+            "target_temperature": 45.0,
+        }
+    )
+    seasonal = mains_water_temperature_c(to_local_time(NOW).timetuple().tm_yday)
+
+    assert optimization.mains_c(boiler, NOW) == pytest.approx(expected or seasonal)
+
+
 def test_no_disinfection_is_planned_while_the_interval_runs():
     assert 60.0 not in _targets_with_legionella(1, 61.0, 60.5)
 
@@ -793,7 +819,7 @@ def test_a_rooms_reading_holds_until_its_thermostats_last_report():
     assert read(600) == (now, pytest.approx(18.5))
 
 
-def test_a_runs_measured_heat_is_summed_to_each_trace_time(monkeypatch):
+def test_a_runs_measured_heat_is_summed_to_each_trace_time(monkeypatch, tmp_path):
     """Per minute, from the run's start: 20 L/min warmed 5 K is 6977 W, the
     first minute's 0 K (no heat yet) - so 4 and 9 minutes of it by 10:05 and
     10:10. The minutes before the run carry none."""
@@ -820,6 +846,8 @@ def test_a_runs_measured_heat_is_summed_to_each_trace_time(monkeypatch):
     )
     optimization = Optimization.__new__(Optimization)
     optimization.loader = SimpleNamespace(load=lambda *_: frame)
+    # No boiler model saved there: the flow as its sensor reads it.
+    optimization.models_path = tmp_path
     times = [start, start + pd.Timedelta("5min"), start + pd.Timedelta("10min")]
 
     def heat_j():
@@ -1184,6 +1212,19 @@ def test_an_evening_target_is_not_lowered_by_draws_for_the_morning_one():
         lambda since: 5.0 if since < morning_end else 2.0,
         now,
     ) == (pytest.approx(43.0),)
+
+
+def test_the_draws_are_for_the_target_window_begun_last():
+    """Morning (07:00) and evening (18:00) targets above the mains, one at
+    the mains between: from 18:00 on the draws ahead are the evening's; at
+    noon still the morning's; before 07:00 none has begun."""
+
+    now = datetime(2026, 10, 31, 16, 20, tzinfo=UTC)
+    today = _day_targets(now, [(28, 29, 40.0), (72, 73, 45.0)])
+
+    assert Optimization.target_since(today, 13.0, today[80].time) == today[72].time
+    assert Optimization.target_since(today, 13.0, today[48].time) == today[28].time
+    assert Optimization.target_since(today, 13.0, today[20].time) is None
 
 
 def _zone_bias(

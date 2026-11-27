@@ -53,9 +53,9 @@ class BoilerThermalModel:
     booster_heat_w: float | None = None
     # The heat pump's electrical draw while the booster runs (W), identified
     # alongside it: the element's heat plus the circulation pump and controls
-    # (real data: 2.19 kW drawn, 1.94 kW measured, 2.21 kW taken up by the
-    # tank - see calorimetric_gain). None counts the booster's heat as its
-    # draw.
+    # (real data: 2.19 kW drawn, the grid meter 2.23 kW up as it switches on,
+    # 1.74-1.87 kW read by the flow sensor uncorrected - see flow_gain). None
+    # counts the booster's heat as its draw.
     booster_electrical_w: float | None = None
     # How far the settled tank ends above the SWW setpoint of a heat pump run
     # that stopped by itself on it (K; see
@@ -73,11 +73,19 @@ class BoilerThermalModel:
     # input is missing. None until runs have shown them.
     q_in_steady_w: float | None = None
     q_in_ramp_seconds: float | None = None
-    # The heat a run puts into the tank per unit of heat its calorimetry
-    # measures (-; see BoilerThermalIdentifier._identify_calorimetric_gain),
-    # read where the whole tank heats: the calorimetry under-reads. None counts
-    # the measured heat as the tank's.
-    calorimetric_gain: float | None = None
+    # The water's true flow per L/min the heat pump's flow sensor reads (-):
+    # the sensor under-reads, so flow times the supply's rise over the return
+    # puts less heat in than the water carries. Every calorimetric heat - the
+    # tank's, the floor's, the COP's - is the reading times it (see
+    # BoilerThermalIdentifier.prepare and saved_flow_gain). Identified on the
+    # tank where all of it heats (see BoilerThermalIdentifier.
+    # _identify_flow_gain), and a flow's, not a temperature's: real data,
+    # legionella runs Jun-Oct 2026, the same at the compressor's 2.9 K rise
+    # (1.12) as at the booster's 1.4 K (1.13), a sensor offset fitted 0.03 K;
+    # the grid meter rose 2.23 kW as the 2 kW booster switched on where the
+    # reading gave 1.74-1.87 kW; and the supply read 62.5 degC over a 61 degC
+    # tank, so no temperature sensor reads low. None reads the flow as it is.
+    flow_gain: float | None = None
     # How much hotter the heat pump's supply runs than the tank it charges, at
     # the tank's energy temperature, once past a run's first step (K; see
     # BoilerThermalIdentifier._identify_supply_margin). None until runs with a
@@ -162,18 +170,17 @@ class BoilerThermalModel:
 
     def heat_at(self, cop: "HeatPumpCOPModel | None", outdoor_c: float | None) -> float:
         """The heat a running compressor puts into the tank at this outdoor
-        temperature (W), as the tank takes it up (calorimetric_gain): the COP
-        model's calorimetric line (see HeatPumpCOPModel.heat_input_w), or
-        without it or an outdoor temperature the tank's own calorimetric heat
-        (q_in_steady_w) - else q_in_nominal_w, an average over whole runs that
-        includes their ramp and so understates a running compressor."""
-
-        gain = self.calorimetric_gain or 1.0
+        temperature (W): the COP model's calorimetric line (see
+        HeatPumpCOPModel.heat_input_w), or without it or an outdoor
+        temperature the tank's own calorimetric heat (q_in_steady_w) - else
+        q_in_nominal_w, an average over whole runs that includes their ramp
+        and so understates a running compressor. All of them from the flow
+        the water really has (see flow_gain)."""
 
         if cop is None or outdoor_c is None or not cop.q_in_at_zero_outdoor_w:
-            return (self.q_in_steady_w or self.q_in_nominal_w) * gain
+            return self.q_in_steady_w or self.q_in_nominal_w
 
-        return float(cop.heat_input_w(outdoor_c)) * gain
+        return float(cop.heat_input_w(outdoor_c))
 
     def ramp_seconds_at(
         self, cop: "HeatPumpCOPModel | None", outdoor_c: float | None
@@ -297,10 +304,6 @@ class BuildingThermalModel:
     # area times g-value times an incidence/soiling factor, identified as one
     # lumped parameter because those factors only ever appear as their product.
     a_eff_m2: float
-    # Share of each thermostat's reading that follows its slab rather than its
-    # room: an operative temperature, 0 the room alone. It belongs to the
-    # sensor, not to the balance: no heat flows because of it.
-    sensor_mass_fraction: float
     # Fraction of the baseload electrical power - every appliance but the heat
     # pump - released as heat in the zone, the whole dwelling: of what is
     # switched on above the standby (asleep_baseload_w), which stays in whole
