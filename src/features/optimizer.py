@@ -3887,23 +3887,24 @@ class MPCOptimizer:
 
         return float(cop_model.clamped_cop(outdoor_c, supply_c, heat_w))
 
-    def least_heat_w(self, outdoor_c: float, cooling: bool = False) -> float:
+    def least_heat_w(
+        self, outdoor_c: float, cooling: bool = False, flow_lpm: float | None = None
+    ) -> float:
         """The least heat (W, a magnitude) a zone run moves at this outdoor
-        temperature: heating, the compressor at the speed its runs hold
-        past their start, which rises in colder air (see
+        temperature, a floor at the room's temperature: heating, the
+        compressor at its least speed there (see
         HeatPumpCOPModel.held_speed_hz), or the controller's least rise over
-        the return at the floor's flow where that is more; else, or before
-        that is known, the floor's runs' least (FloorCircuitModel.min_heat_w).
-        0.0 without a floor circuit model.
+        the return at this flow (default the floor circuit's) where that is
+        more; else, or before that is known, the floor's runs' least
+        (FloorCircuitModel.min_heat_w). 0.0 without a floor circuit model.
 
         The controller holds the water's rise, not the compressor's speed: at
         its least the base rise and the supply's overshoot (see
-        domain.ecodan.rise_heat_w), which a frosting coil - less heat per turn
-        (see HeatPumpCOPModel.frost_heat_loss) - reaches only at a higher
-        speed. Real data, Aug-Nov 2026, quarter hours at the least ask, the
-        defrosts' loss taken off: below 2 degC 2.55 kW measured against 2.1
-        at the held speed alone (-17-19%), 2.5 with the rise (-3%); from 6
-        degC the held speed's heat is the more and nothing changes."""
+        domain.ecodan.rise_heat_w), so fewer loops open, with less flow, take
+        less heat (real data, 1 Sep-30 Nov 2026, settled quarters at the
+        least ask: 3.8 kW at 20 L/min, 3.5 kW at 18), and a frosting coil -
+        less heat per turn (see HeatPumpCOPModel.frost_heat_loss) - reaches
+        it only at a higher speed."""
 
         circuit = self.floor_circuit_model
 
@@ -3916,13 +3917,12 @@ class MPCOptimizer:
             return circuit.min_heat_w
 
         least_w = model.held_heat_w(outdoor_c)
+        flow_lpm = flow_lpm or circuit.flow_lpm
 
-        if least_w and circuit.flow_lpm:
+        if least_w and flow_lpm:
             least_w = max(
                 least_w,
-                ecodan.rise_heat_w(
-                    ecodan.MIN_RISE_K, circuit.flow_lpm, model.supply_overshoot
-                ),
+                ecodan.rise_heat_w(ecodan.MIN_RISE_K, flow_lpm, model.supply_overshoot),
             )
 
         return least_w or circuit.min_heat_w
@@ -4604,13 +4604,6 @@ class MPCOptimizer:
         if operating is None:
             return
 
-        # The compressor's least heat each step (see least_heat_w), never past
-        # the most, so a run stays possible.
-        least_heat_w = [
-            min(self.least_heat_w(zone_outdoor_c[k], cooling), max_heat_w)
-            for k in range(num_steps)
-        ]
-
         # The product T_sink * space_on, exact for a binary decision within the
         # sink's range, which the unheated and flat-out rollouts bound - the
         # slabs' mean being monotone in the heat like each slab.
@@ -4628,6 +4621,12 @@ class MPCOptimizer:
             for living, rest in floor_open
         ]
         model.zone_floor_flow_lpm = flow_lpm
+        # The least heat each step (see least_heat_w), never past the most, so
+        # a run stays possible.
+        least_heat_w = [
+            min(self.least_heat_w(outdoor, cooling, flow), max_heat_w)
+            for outdoor, flow in zip(zone_outdoor_c, flow_lpm, strict=True)
+        ]
         conductance = [
             float(floor_circuit_conductance_w_per_k(operating, living + rest, flow))
             for (living, rest), flow in zip(floor_open, flow_lpm, strict=True)
@@ -4651,11 +4650,19 @@ class MPCOptimizer:
             model.space_power_kw = pyo.Var(model.K, domain=pyo.NonNegativeReals)
             model.space_power_w = _watts(model.space_power_kw)
 
-        # A run the zone starts from off runs faster than the speed it holds
-        # for its first hour or so (see HeatPumpCOPModel.start_excess_hz), so
-        # its heat is no less than that speed's: the excess (W) each step k
-        # has from the start at step j, j -1 the run under way the zone
-        # started - excess[k][j]. A step a run the tank handed over has none.
+        # Into a floor colder than its supply floor is reached over, a run the
+        # zone starts from off moves more than its least: the controller holds
+        # the supply at that floor however low the bias asks
+        # (FloorCircuitModel.min_supply_c), so the heat is what it brings into
+        # the floor, G (supply - floor), until the floor has warmed. The excess
+        # (W) each step k has from the start at step j, j -1 the run under way
+        # the zone started - excess[k][j]. Its first step ramps up, at the
+        # least; a run the tank handed over has none, its loop warm. Real
+        # data, 18 cold starts Sep-Nov 2026 at the least ask: ~1.2 kWh through
+        # every loop, ~0 through the living room's alone, whose smaller G
+        # brings no more than the least - which an excess fitted over them all
+        # (14 Hz falling over 3 hours) gave both (30 Nov 2026: planned 5.2
+        # kW, 3.1 run).
         excess: list[dict[int, float]] = [{} for _ in range(num_steps)]
         # The zone starting the compressor (see minimum_runtime).
         opened = [
@@ -4663,31 +4670,46 @@ class MPCOptimizer:
             for k in range(num_steps)
         ]
 
-        if not cooling and efficiency is not None and efficiency.start_excess_seconds:
-            step_s = self.config.step_hours * 3600.0
-            begins_s = np.r_[0.0, np.cumsum(dt_hours)] * 3600.0
-            # Each start's time from now (s).
-            starts_s = {j: begins_s[j] for j in range(num_steps)}
+        if not cooling and efficiency is not None and operating.min_supply_c:
+            # Each start and the floor it meets. Left alone until then, but no
+            # colder than the band holds its room: whatever the plan heats
+            # before is not known here. A start within hours of an earlier run
+            # meets a warmer floor than this.
+            starts = {}
+
+            for j, state in enumerate(unheated):
+                short_k = (
+                    max(float(minimum_c[j]) - sink_c(j, state), 0.0)
+                    if minimum_c is not None
+                    else 0.0
+                )
+                starts[j] = state + short_k
 
             if data.space_on_current and data.space_elapsed_hours > 0.0:
-                starts_s[-1] = -data.space_elapsed_hours * 3600.0
+                starts[-1] = initial
 
-            for k in range(num_steps):
-                for j, start_s in starts_s.items():
-                    if j > k:
-                        continue
+            for j, state in starts.items():
+                for k in range(max(j, 0), num_steps):
+                    excess_w = 0.0
 
-                    excess_w = min(
-                        efficiency.start_excess_heat_w(
-                            zone_outdoor_c[k],
-                            begins_s[k] - start_s - step_s,
-                            begins_s[k + 1] - start_s - step_s,
-                        ),
-                        max_heat_w - least_heat_w[k],
-                    )
+                    if k > j:
+                        excess_w = (
+                            min(
+                                conductance[k]
+                                * (operating.min_supply_c - sink_c(k, state)),
+                                max_heat_w,
+                            )
+                            - least_heat_w[k]
+                        )
 
-                    if excess_w > 0.0:
+                        if excess_w <= 0.0:
+                            break
+
                         excess[k][j] = excess_w
+
+                    heat_w = least_heat_w[k] + excess_w
+                    a_d, b_d = zone_step(k)
+                    state = a_d @ state + b_d @ inputs_at(k, heat_w, moved_per_w[k])
 
         def started(k: int, j: int):
             """1 where step k is in the run the start j opened, 0 or less
@@ -4980,16 +5002,13 @@ class MPCOptimizer:
                 return low_w
 
             # A run moves the compressor's least - steered, the larger of that
-            # and the sun's heat - and a start's excess on top: no more,
-            # whatever its supply. Simplified: into a cold screed the
-            # controller's supply
-            # floor lifts a start above that (24 Nov 2026: +1.1-2.0 kW over the
-            # first ~45 min) only as far as the fitted start excess has it -
-            # the rest (~0.5 kWh of heat a cold start) is left out. Bounded by
+            # and the sun's heat - and a cold floor's excess on top: no more,
+            # whatever its supply. The excess is the one of the floor each
+            # start meets, worked out beforehand: an exact choice per step of
+            # which bounds (a binary) ran the solve into its time limit, and
             # the chord of max(least, sun, the floor's lift) over the floor's
-            # range instead, a day ahead the plan ran ~0.9 kW above the least
-            # (25 Nov 2026), and an exact choice per step of which bounds (a
-            # binary) ran the solve into its time limit.
+            # range ran the plan a day ahead ~0.9 kW above the least (25 Nov
+            # 2026).
             if at_least:
                 overshoot = (
                     self.space_cop_model.supply_overshoot

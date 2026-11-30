@@ -458,9 +458,6 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         power_ramp_s, power_offset_s = (
             self._power_ramp(df) if self.key == "dhw" else (0.0, None)
         )
-        excess_hz, excess_s = (
-            self._start_excess(df) if self.key == "heating" else (0.0, 0.0)
-        )
         defrosts = self._defrost(df)
         df = self.prepare(df)
 
@@ -590,7 +587,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             else ((), 0.0)
         )
         held_outdoor_c, held_hz = (
-            self._held_speed_line(df) if speed_heat_w else ((), ())
+            self._held_speed_steps(df) if speed_heat_w else ((), ())
         )
         overshoot_k, overshoot_gone_rise_k = (
             self._supply_overshoot(df) if self.key == "heating" else (0.0, 0.0)
@@ -630,16 +627,12 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             logger.info(
                 "Heat pump COP calibration (%s): heat %.0f %+.1f*f %+.1f*T "
                 "%+.2f*f*T W at f Hz, T degC outdoor with the coil clear, %.0f%% "
-                "less frosting; runs hold %s Hz at %s "
-                "degC outdoor; from off %.1f Hz faster as the first step ends, "
-                "falling over %.0f min",
+                "less frosting; runs hold %s Hz at %s degC outdoor",
                 self.mode,
                 *speed_heat_w,
                 frost_heat_loss * 100.0,
                 np.round(held_hz, 1).tolist(),
                 np.round(held_outdoor_c, 1).tolist(),
-                excess_hz,
-                excess_s / 60.0,
             )
 
         # Planning (MPCOptimizer) needs a stand-in for the heat pump's actual
@@ -672,8 +665,6 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             handover_heat_j=handover_heat_j,
             defrost_restart_share=defrost_restart_share,
             start_power_ramp_seconds=power_ramp_s,
-            start_excess_hz=excess_hz if speed_heat_w else 0.0,
-            start_excess_seconds=excess_s if speed_heat_w else 0.0,
             defrost_power_offset_seconds=power_offset_s,
             defrost_max_rate_per_h=defrosts.max_rate_per_h,
             defrost_half_outdoor_c=defrosts.half_outdoor_c,
@@ -875,20 +866,10 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
     # Sep-Nov 2026: 42-46 Hz over their second and third quarter hour, 35-38
     # Hz after). prepare() already leaves out the first STARTUP of it.
     HELD_SPEED_SETTLE = pd.Timedelta(minutes=45)
-    # How long a speed is held to count as one a run holds, not a pass on
-    # the way down: a quarter hour, the plan's step.
-    HELD_SPEED_WINDOW = pd.Timedelta(minutes=15)
-
-    @classmethod
-    def _lowest_held_hz(cls, speed: pd.Series) -> float:
-        """The lowest speed (Hz) a run held for HELD_SPEED_WINDOW, its median
-        over each such window: speed is its readings from HELD_SPEED_SETTLE
-        on, by time. NaN where that part of the run is shorter."""
-
-        held = speed.rolling(cls.HELD_SPEED_WINDOW).median()
-        held = held[held.index >= held.index[0] + cls.HELD_SPEED_WINDOW]
-
-        return float(held.min()) if len(held) else np.nan
+    # The share of the settled readings at an outdoor temperature below the
+    # speed taken as the least there: not the minimum, as a single reading
+    # caught on the way out of a defrost or a stop is not a speed held.
+    HELD_SPEED_QUANTILE = 0.10
 
     @staticmethod
     def _running(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
@@ -951,74 +932,38 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
 
         return tuple(float(c) for c in line), min(max(1.0 - kept, 0.0), 1.0)
 
-    def _held_speed_line(
+    def _held_speed_steps(
         self, df: pd.DataFrame
     ) -> tuple[tuple[float, ...], tuple[float, ...]]:
-        """(outdoor temperatures degC, the speed Hz runs hold), see
-        HeatPumpCOPModel.held_speed_hz: each run's lowest speed held from
-        HELD_SPEED_SETTLE on (see _lowest_held_hz), as a line falling with the
-        outdoor temperature down to a floor speed it holds in milder air - the
-        unit turns down less in colder air, never more, and no further than
-        its least speed. Knee (at one of the runs' temperatures), floor and
-        slope by least squares on the runs.
+        """(outdoor temperatures degC, the least speed Hz runs hold there), see
+        HeatPumpCOPModel.held_speed_hz: at each whole degree a low quantile of
+        the speeds read from HELD_SPEED_SETTLE on, as steps never rising with
+        the outdoor temperature - the unit turns down less in colder air.
 
-        The lowest, not the median: the speed follows what the controller
-        asks over the return - at 7.5-9 degC 28 Hz at its least ask (the flow
-        setpoint 2 K over the return), 30 at 2.5 K, 35 at 3 K, 38 beyond -
-        and a run's median holds whatever the plan asked of it, more than the
-        least the plan bounds its runs by. Each day on the runs before it, in
-        the quarter hours the controller asked for its least, the power read
-        +10.9% (96 W per quarter hour) on the median from 45 minutes, -0.6%
-        (68 W) on the lowest held a quarter hour (real data, Aug-Nov 2026, 160
-        quarter hours; 16 Nov a run held 26-28 Hz at 8 degC for 2.5 hours
-        where the median line said 33.7).
-
-        A line, not steps never rising (as _speed_steps): the runs' speeds
-        scatter at one outdoor temperature (what the bias asked, the floor's
-        warmth), and steps through them jumped up to 90 Hz/K, so a forecast
-        0.2 K colder raised a plan's power 10%."""
+        Steps, as the unit's own least speeds are: at the unit's sensor, a run
+        asked for its least sat at 46 Hz from -3 degC down, 32 from -2 to 4,
+        26 from 5 to 12 and 20 above (real data, Aug-Nov 2026). A line through
+        each run's lowest speed ran straight through them once frost days
+        pulled its cold end up: 30.6 Hz at 6 degC, where the unit held 26 (30
+        Nov 2026: the plan 12% over the heat and 25% over the power), and 36
+        Hz at -4, where it held 46. Against the forecast, which strays a
+        degree from the sensor, the steps come out softened by themselves."""
 
         df, speed = self._running(df)
         run = (df["time"].diff() > self.RUN_GAP).cumsum()
         since = df["time"] - df["time"].groupby(run).transform("first")
         settled = since + self.STARTUP >= self.HELD_SPEED_SETTLE
-        held = pd.Series(speed[settled].to_numpy(), index=df["time"][settled])
-        runs = pd.DataFrame(
-            {
-                "outdoor_c": df["T_outdoor"].groupby(run).mean(),
-                "speed": held.groupby(run[settled].to_numpy()).apply(
-                    self._lowest_held_hz
-                ),
-            }
-        ).dropna()
 
-        if runs.empty:
+        if not settled.any():
             return (), ()
 
-        outdoor_c = runs["outdoor_c"].to_numpy()
-        held_hz = runs["speed"].to_numpy()
-        best = None
+        by_outdoor = speed[settled].groupby(df["T_outdoor"][settled].round())
 
-        # The coldest knee is a flat line (slope 0), so one always fits.
-        for knee_c in np.unique(outdoor_c):
-            design = np.column_stack(
-                [np.ones(len(runs)), np.maximum(knee_c - outdoor_c, 0.0)]
-            )
-            floor_hz, slope_hz_per_k = np.linalg.lstsq(design, held_hz, rcond=None)[0]
+        held_hz = by_outdoor.quantile(self.HELD_SPEED_QUANTILE)
 
-            if slope_hz_per_k < 0.0:
-                continue
-
-            error = float(np.sum((design @ (floor_hz, slope_hz_per_k) - held_hz) ** 2))
-
-            if best is None or error < best[0]:
-                best = (error, knee_c, floor_hz, slope_hz_per_k)
-
-        _, knee_c, floor_hz, slope_hz_per_k = best
-        points_c = np.unique([outdoor_c.min(), knee_c, outdoor_c.max()])
-        points_hz = floor_hz + slope_hz_per_k * np.maximum(knee_c - points_c, 0.0)
-
-        return tuple(points_c.tolist()), tuple(points_hz.tolist())
+        return self._falling_steps(
+            held_hz.index.to_series(), held_hz, by_outdoor.size()
+        )
 
     # The least readings the supply's overshoot is fitted on.
     MIN_OVERSHOOT_READINGS = 100
@@ -1837,85 +1782,6 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             return ramp_s, None
 
         return ramp_s, float(np.median(offsets))
-
-    # The longest a start's excess speed may take to fall away: past any seen
-    # (9 cold starts, Oct-Nov 2026: 68 minutes fitted).
-    MAX_START_EXCESS_SECONDS = 3 * 3600.0
-
-    def _start_excess(self, df: pd.DataFrame) -> tuple[float, float]:
-        """(Hz, s) of HeatPumpCOPModel.start_excess_hz/_seconds: by least
-        squares over the minutes after the first planning step of each run
-        the compressor starts from off, of its speed above the lowest it
-        holds from HELD_SPEED_SETTLE on (see _held_speed_line), against
-        a line falling from its value as that step ends to none. Out of a
-        defrost the compressor runs its own restart. (0.0, 0.0) without
-        enough such runs, or none faster."""
-
-        df = self._minute_readings(df)
-        frequency = df["compressor_frequency"].to_numpy()
-        running = (df["state"] == self.mode).to_numpy(dtype=bool)
-        steady = ~defrost_active(df).to_numpy() & (frequency > 0.0)
-        seconds = elapsed_seconds(df)
-        step_s = MPCConfig().step_hours * 3600.0
-        settle_s = self.HELD_SPEED_SETTLE.total_seconds()
-        stretches = []
-
-        for first in np.flatnonzero(self._cold_starts(df)):
-            end = first
-
-            while end + 1 < len(df) and running[end + 1]:
-                end += 1
-
-            rows = np.arange(first, end + 1)
-            rows = rows[steady[rows]]
-            # From the middle of each minute.
-            since = seconds[rows] - seconds[first] + 30.0
-            held = since >= settle_s
-
-            if not held.any():
-                continue
-
-            held_hz = self._lowest_held_hz(
-                pd.Series(
-                    frequency[rows][held], index=df["time"].to_numpy()[rows][held]
-                )
-            )
-
-            if np.isnan(held_hz):
-                continue
-
-            after = since >= step_s
-            stretches.append((since[after] - step_s, frequency[rows][after] - held_hz))
-
-        if len(stretches) < BoilerThermalIdentifier.MIN_RAMP_RUNS:
-            return 0.0, 0.0
-
-        def fit(duration_s: float) -> tuple[float, float]:
-            # (squared Hz^2, Hz): the excess at the step's end is linear.
-            shares = [np.clip(1.0 - t / duration_s, 0.0, None) for t, _ in stretches]
-            excess_hz = sum(
-                float(g @ x) for g, (_, x) in zip(shares, stretches, strict=True)
-            ) / max(sum(float(g @ g) for g in shares), 1e-9)
-            squared = sum(
-                float(np.sum((x - excess_hz * g) ** 2))
-                for g, (_, x) in zip(shares, stretches, strict=True)
-            )
-
-            return squared, excess_hz
-
-        duration_s = float(
-            minimize_scalar(
-                lambda d: fit(d)[0],
-                bounds=(60.0, self.MAX_START_EXCESS_SECONDS),
-                method="bounded",
-            ).x
-        )
-        excess_hz = fit(duration_s)[1]
-
-        if excess_hz <= 0.0:
-            return 0.0, 0.0
-
-        return excess_hz, duration_s
 
     @staticmethod
     def _fit_heat_input(df: pd.DataFrame, speed_ratio=1.0) -> tuple[float, float]:

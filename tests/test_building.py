@@ -1206,6 +1206,47 @@ def test_forecast_takes_the_rooms_unexplained_heat_by_time_of_day():
     assert added["living_gain_w"].abs().mean() < 0.1 * loss_w
 
 
+def test_the_rooms_habit_leaves_out_what_a_run_leaves_behind(monkeypatch):
+    """The filter gives back after a run what its model took too much for in
+    it: none of that is the rooms' habit, nor a heat seen on too few days."""
+
+    identifier = _identifier()
+    identifier.model = TRUE_MODEL
+    time = pd.date_range("2026-11-01", periods=14 * 96, freq="15min", tz="UTC")
+    local = time.tz_convert(LOCAL_TIMEZONE)
+    hour = np.asarray(local.hour + local.minute / 60)
+    unexplained = np.zeros((len(time), 2))
+    # After the floor's runs of 10-12 h for an hour, at night a real habit, and
+    # on two days only some at 20 h.
+    unexplained[(hour >= 12) & (hour < 13), 0] = 1000.0
+    unexplained[hour < 5, 0] = 100.0
+    unexplained[(hour >= 20) & (hour < 22) & (np.asarray(local.day) <= 2), 0] = 500.0
+    prepared = pd.DataFrame(
+        {
+            "time": time,
+            "dt_seconds": 900.0,
+            # And runs at 20 h on every other day, which leaves the two.
+            "Q_floor_w": np.where(
+                ((hour >= 10) & (hour < 12))
+                | ((hour >= 20) & (hour < 22) & (np.asarray(local.day) > 2)),
+                3000.0,
+                0.0,
+            ),
+        }
+    )
+    monkeypatch.setattr(identifier, "prepare", lambda df: prepared)
+    monkeypatch.setattr(identifier, "_filtered", lambda *a: None)
+    monkeypatch.setattr(identifier, "_inputs", lambda *a: None)
+    monkeypatch.setattr(identifier, "_schedule", lambda *a: None)
+    monkeypatch.setattr(identifier, "_unexplained_heat_w", lambda *a: unexplained)
+
+    habit = identifier.room_heat_habit(prepared, time[-1].to_pydatetime())
+
+    assert habit.loc[12 * 60 : 13 * 60, "living"].abs().max() < 1.0
+    assert habit.loc[20 * 60 : 21 * 60 + 45, "living"].abs().max() < 1.0
+    assert habit.loc[2 * 60, "living"] == pytest.approx(100.0)
+
+
 def test_forecast_needs_both_a_past_and_a_future():
     identifier, df, _ = _calibrated()
 

@@ -733,23 +733,12 @@ class HeatPumpCOPModel:
     frost_heat_loss: float = 0.0
     # The lowest speed (Hz) heating runs hold once past their start - where
     # the controller asks for its least - at the outdoor temperatures they
-    # were seen at (degC, rising): the outdoor unit turns down less in colder
-    # air (real data, Aug-Nov 2026, at the least ask: 26-28 Hz above ~7.5
-    # degC, 32 Hz below 6.5 degC).
+    # were seen at (degC, rising): the outdoor unit's own least speed, which
+    # steps up in colder air (see HeatPumpCOPIdentifier._held_speed_steps).
     # Interpolated between the temperatures seen, held beyond them. Empty
     # until calibrated: the floor's own least (FloorCircuitModel.min_heat_w).
     held_speed_outdoor_c: tuple[float, ...] = ()
     held_speed_hz: tuple[float, ...] = ()
-    # How much faster (Hz) than that a heating run the compressor starts from
-    # off runs as its first planning step ends, and over how long (s) after
-    # that it falls linearly to none: from off the loop's water lies below the
-    # controller's supply floor, so it speeds the compressor up to reach it
-    # and turns it down only slowly once past (real data, 9 cold starts
-    # Oct-Nov 2026: 8.6 Hz falling over 68 minutes; 14 Nov 42-55 Hz for 40
-    # minutes where 36 Hz held). A run the tank hands over is at its speed
-    # within minutes (31 runs). 0.0 until calibrated, and for the other modes.
-    start_excess_hz: float = 0.0
-    start_excess_seconds: float = 0.0
     # How far (K) the supply a heating run holds sits above the flow setpoint
     # the controller asks at its base rise over the return, falling linearly
     # to none at a rise of supply_overshoot_gone_rise_k (K) asked: the
@@ -798,30 +787,6 @@ class HeatPumpCOPModel:
         speed_hz = np.interp(T_outdoor, self.held_speed_outdoor_c, self.held_speed_hz)
 
         return float(self.speed_heat_w_at(speed_hz, T_outdoor))
-
-    def start_excess_heat_w(
-        self, T_outdoor: float, from_s: float, to_s: float
-    ) -> float:
-        """The mean heat (W) a heating run started from off moves beyond its
-        held speed's between from_s and to_s seconds after its first planning
-        step ended - none before that, see start_excess_hz; 0.0 until
-        calibrated."""
-
-        if not self.start_excess_seconds or not self.speed_heat_w or to_s <= from_s:
-            return 0.0
-
-        def integral_s(t: float) -> float:
-            # Of the excess's share, 1 - t / start_excess_seconds, from 0 to t.
-            t = min(max(t, 0.0), self.start_excess_seconds)
-            return t - t * t / (2.0 * self.start_excess_seconds)
-
-        share = (integral_s(to_s) - integral_s(from_s)) / (to_s - from_s)
-        _, per_hz, _, per_hz_k = self.speed_heat_w
-        frosting = 1.0 - self.frost_heat_loss * self.frost_share(T_outdoor)
-
-        return float(
-            self.start_excess_hz * share * (per_hz + per_hz_k * T_outdoor) * frosting
-        )
 
     def cop(self, T_outdoor: float, T_supply: float, heat_w=None) -> float:
         """Carnot COP scaled by eta_carnot - see

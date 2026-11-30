@@ -3988,55 +3988,86 @@ def test_in_frost_the_least_is_the_controllers_rise_the_coil_needs_more_speed_fo
     assert optimizer.least_heat_w(10.0) == pytest.approx(frosting.held_heat_w(10.0))
 
 
-def test_a_run_the_zone_starts_from_off_moves_its_starts_excess_heat():
-    """From off the compressor runs past the speed it holds for its first
-    hour (HeatPumpCOPModel.start_excess_hz): in the steps after the one it
-    starts in, a run the zone opens moves that much more than its least, and
-    the result reports it as the least the bias is to ask for. A run under
-    way the zone started carries on with what is left of it."""
+def test_the_least_rise_follows_the_flow_through_the_open_loops():
+    """Fewer loops open take less flow, and the controller's least rise over
+    the return then less heat; the plan takes each step's own flow."""
 
     model = replace(
         COP_MODEL,
-        speed_heat_w=(600.0, 75.0, -5.0, 2.0),
-        held_speed_outdoor_c=(4.0, 8.0),
-        held_speed_hz=(26.0, 26.0),
-        start_excess_hz=9.0,
-        start_excess_seconds=3600.0,
+        speed_heat_w=(0.0, 10.0, 0.0, 0.0),
+        held_speed_outdoor_c=(0.0, 10.0),
+        held_speed_hz=(35.0, 30.0),
     )
     optimizer = MPCOptimizer(
         THERMAL_MODEL,
         MPCConfig(),
         cop_model=COP_MODEL,
         building_model=TWO_NODE,
-        floor_circuit_model=HEATING,
+        floor_circuit_model=replace(HEATING, flow_lpm=20.0),
         space_cop_model=model,
     )
+    result = optimizer.solve(_cold_day(steps=48, zone_loop_flows=((1.0, 16.0),)))
+    on = np.asarray(result.space_schedule, dtype=bool)
+
+    assert on.any()
+    assert np.asarray(result.space_heat_w)[on] == pytest.approx(
+        ecodan.rise_heat_w(ecodan.MIN_RISE_K, 16.0), abs=1.0
+    )
+
+
+def test_a_run_from_off_moves_what_the_supply_floor_brings_into_a_cold_floor():
+    """The controller holds the supply at its floor however low it is asked:
+    into a cold floor a run started from off moves G (supply - floor), falling
+    to its least as the floor warms, from the step after the one it starts in;
+    through a G that brings no more than the least, the least. A run under way
+    the zone started goes on from the floor as it is now."""
+
+    model = replace(
+        COP_MODEL,
+        speed_heat_w=(600.0, 75.0, -5.0, 2.0),
+        held_speed_outdoor_c=(4.0, 8.0),
+        held_speed_hz=(26.0, 26.0),
+    )
     least_w = model.held_heat_w(5.0)
+    # Over a 20 degC floor 800 W more than the least.
+    supply_c = 20.2 + (least_w + 800.0) / HEATING.conductance_w_per_k
 
-    def excess_w(from_s: float) -> float:
-        return model.start_excess_heat_w(5.0, from_s, from_s + 900.0)
+    def solve(conductance_w_per_k: float, **overrides):
+        return MPCOptimizer(
+            THERMAL_MODEL,
+            MPCConfig(),
+            cop_model=COP_MODEL,
+            building_model=TWO_NODE,
+            floor_circuit_model=replace(
+                HEATING,
+                conductance_w_per_k=conductance_w_per_k,
+                min_supply_c=supply_c,
+            ),
+            space_cop_model=model,
+        ).solve(_cold_day(steps=48, **overrides))
 
-    result = optimizer.solve(_cold_day(steps=48))
+    result = solve(HEATING.conductance_w_per_k)
     on = np.asarray(result.space_schedule, dtype=bool)
     heat = np.asarray(result.space_heat_w)
     first = int(np.argmax(on))
 
     assert on.any() and not result.schedule[first], "expected a zone run from off"
     assert on[first : first + 3].all()
-    assert result.space_least_heat_w[first] == pytest.approx(least_w)
+    assert heat[first] == pytest.approx(least_w, abs=1.0)
+    assert least_w + 200.0 < heat[first + 2] < heat[first + 1]
+    assert heat[on] == pytest.approx(np.asarray(result.space_least_heat_w)[on], abs=1.0)
 
-    for after in (1, 2):
-        expected_w = least_w + excess_w((after - 1) * 900.0)
-        assert result.space_least_heat_w[first + after] == pytest.approx(expected_w)
-        assert heat[first + after] >= expected_w - 1e-3
+    weak = solve(0.5 * HEATING.conductance_w_per_k)
+    on = np.asarray(weak.space_schedule, dtype=bool)
 
-    # Half an hour into a run the zone started: the excess from 15 minutes on.
-    under_way = optimizer.solve(
-        _cold_day(steps=48, space_on_current=True, space_elapsed_hours=0.5)
+    assert np.asarray(weak.space_heat_w)[on] == pytest.approx(least_w, abs=1.0)
+
+    under_way = solve(
+        HEATING.conductance_w_per_k, space_on_current=True, space_elapsed_hours=0.5
     )
 
     assert under_way.space_schedule[0]
-    assert under_way.space_least_heat_w[0] == pytest.approx(least_w + excess_w(900.0))
+    assert under_way.space_heat_w[0] == pytest.approx(least_w + 800.0, abs=100.0)
 
 
 def test_in_frost_a_run_heats_the_tank_less_by_what_defrosts_take_back():
