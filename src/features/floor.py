@@ -49,6 +49,7 @@ from domain.physics import (
     floor_circuit_conductance_w_per_k,
     floor_pipe_conductance_w_per_k,
 )
+from features.boiler import defrost_active
 from features.building import BuildingThermalIdentifier
 from features.cop import HeatPumpCOPIdentifier
 from features.identifier import SystemIdentifier
@@ -68,12 +69,14 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
     # The most it moves, the same way: a high quantile, so one reading caught
     # in a transient does not set it.
     MAX_HEAT_QUANTILE = 0.90
-    # The coolest supply it holds, the same way but lower: the supply sits on
-    # the controller's floor only on a run's coldest quarters, so in fewer
-    # readings than the compressor sits at its lowest speed (real data,
-    # Sep-Nov 2026, floor set at 24 degC: 24.4 at 0.05, 24.7 at 0.10, 23.9 at
-    # 0.02).
-    MIN_SUPPLY_QUANTILE = 0.05
+    # The coolest supply it holds, the same way, over the readings held (see
+    # runs): the supply on the controller's floor (real data, Sep-Nov 2026,
+    # floor set at 24 degC: 24.9 at 0.10, 24.75 at 0.05, against 24.9 +- 0.15
+    # in the quarters asked for exactly the floor). Every settled reading
+    # instead, the defrosts' cooled water read 23.1 in frost.
+    MIN_SUPPLY_QUANTILE = 0.10
+    # How long after a defrost the supply counts as cooled by it.
+    DEFROST_RECOVERY = pd.Timedelta(minutes=30)
 
     # How long the screed between the pipes takes to settle against the water:
     # lateral conduction over half a pipe spacing, (7.5 cm)^2 / 6e-7 m2/s, some
@@ -165,6 +168,13 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
         prepared["settled"] = running & (
             prepared["time"] - start >= HeatPumpCOPIdentifier.STARTUP
         )
+        # Holding its supply: past the start's own and clear of a defrost.
+        thawed = prepared["time"].where(defrost_active(prepared)).ffill()
+        prepared["held"] = (
+            running
+            & (prepared["time"] - start >= HeatPumpCOPIdentifier.HELD_SPEED_SETTLE)
+            & ~(prepared["time"] - thawed < self.DEFROST_RECOVERY)
+        )
 
         return prepared.loc[running]
 
@@ -213,6 +223,7 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
         heat = settled["Q_floor_w"].to_numpy(dtype=float)
         open_ = settled["open"].to_numpy(dtype=float)
         flow = settled["floor_flow_lpm"].to_numpy(dtype=float)
+        held_c = settled.loc[settled["held"], "T_supply"]
         model = FloorCircuitModel(
             supply_at_zero_outdoor_c=intercept,
             supply_per_outdoor_k=slope,
@@ -221,8 +232,8 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
             max_heat_w=float(np.quantile(np.abs(heat), self.MAX_HEAT_QUANTILE)),
             flow_lpm=float(np.median(flow)),
             min_supply_c=(
-                float(np.quantile(settled["T_supply"], self.MIN_SUPPLY_QUANTILE))
-                if self.sign > 0.0
+                float(np.quantile(held_c, self.MIN_SUPPLY_QUANTILE))
+                if self.sign > 0.0 and len(held_c)
                 else 0.0
             ),
         )

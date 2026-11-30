@@ -342,11 +342,10 @@ class MPCResult:
     # the heat pump's own curve while heating, the plan's choice while cooling
     # - the setpoint to give it. Empty without a space-heating model.
     space_supply_c: tuple[float, ...] = ()
-    # The least heat each step's run moves (W): the compressor at the speed
-    # its runs hold, and a start's excess over it (see
-    # MPCOptimizer.least_heat_w, HeatPumpCOPModel.start_excess_hz) - what the
-    # heat pump gives at the bias that asks for its least. Empty without a
-    # space-heating model.
+    # The least heat each step's run moves (W, see MPCOptimizer.least_heat_w),
+    # and a cold floor's excess over it after a start - what the heat pump
+    # gives at the bias that asks for its least. Empty without a space-heating
+    # model.
     space_least_heat_w: tuple[float, ...] = ()
     # The electricity the zone's plan draws per step (W), positive either way:
     # its heat, taken or given, over the COP.

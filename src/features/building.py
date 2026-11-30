@@ -347,6 +347,10 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
     # better). Heat adds up, so its mean over the hours is what carries on;
     # the median over days still lets one odd day go.
     HABIT_SPAN = timedelta(hours=2)
+    # The least days a quarter hour's habit is read from: fewer are not a habit
+    # but a day's own - by day in winter, with a run on most days, the three
+    # weeks hold a handful of quarters between the runs.
+    HABIT_MIN_DAYS = 5
 
     # The zone sensors report on a 0.01 K grid - verified against 30 days of
     # raw readings, which sit on it exactly and do not fit a coarser one. A
@@ -2629,8 +2633,17 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         shower's warmth - per local quarter hour of the day (W; index the
         minute of the day, a column a room): the median over the frame's
         HABIT_HISTORY_DAYS up to now of its mean over the HABIT_SPAN around
-        it, the floor's runs left out - its own error is not a habit, and a
-        plan decides its runs (see forecast())."""
+        it, none from fewer than HABIT_MIN_DAYS. The floor's runs left out and
+        the settling of the screed after each (FloorCircuitIdentifier.
+        SCREED_SETTLE): the model's error on the floor's heat is not a habit,
+        and a plan decides its runs (see forecast()) - the filter takes off
+        in a run what it gives back after it, so by day, where only the gaps
+        between runs were read, the living room's habit was 200-400 W of it
+        (real data, 45 days to 30 Nov 2026, forecasts over 6 h from every
+        hour: 10 days' bias +0.10 -> +0.04 K, mean error 0.133 -> 0.115 K)."""
+
+        # Imported here: floor imports this module.
+        from features.floor import FloorCircuitIdentifier
 
         model = self.get_model()
         prepared = self.prepare(df)
@@ -2646,9 +2659,11 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             prepared["dt_seconds"].to_numpy(dtype=float),
             self._schedule(model, prepared),
         )
+        ran = prepared["time"].where(prepared["Q_floor_w"] != 0.0).ffill()
         usable = (
             (prepared["time"] >= now - timedelta(days=self.HABIT_HISTORY_DAYS))
             & (prepared["Q_floor_w"] == 0.0)
+            & ~(prepared["time"] - ran < FloorCircuitIdentifier.SCREED_SETTLE)
         ).to_numpy(copy=True)
         # The filter's first step has no prediction to differ from.
         usable[0] = False
@@ -2665,12 +2680,13 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             .to_numpy()
         )
 
-        return (
-            pd.DataFrame(spanned[usable], columns=["living", "rest"])
-            .groupby(minute[usable])
-            .median()
-            .reindex(range(0, 24 * 60, 15), fill_value=0.0)
+        by_minute = pd.DataFrame(spanned[usable], columns=["living", "rest"]).groupby(
+            minute[usable]
         )
+        # A quarter hour once a day: its count is its days.
+        habit = by_minute.median().where(by_minute.count() >= self.HABIT_MIN_DAYS)
+
+        return habit.reindex(range(0, 24 * 60, 15)).fillna(0.0)
 
     # The span a room's rise in a run is read over (see room_run_rise): the
     # rooms' thermostats report every 30 minutes in 0.1 K steps, so a quarter

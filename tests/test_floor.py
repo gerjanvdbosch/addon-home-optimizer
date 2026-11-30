@@ -36,6 +36,7 @@ def _runs(lengths: list[int], rng: np.random.Generator) -> pd.DataFrame:
                     "time": time,
                     "run": run,
                     "settled": step > 0,
+                    "held": step > 2,
                     "T_out": outdoor,
                     "T_supply": supply,
                     "T_mass": mass,
