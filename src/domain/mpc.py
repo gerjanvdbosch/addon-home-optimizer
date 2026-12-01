@@ -46,10 +46,10 @@ class MPCConfig:
     # heat lost by the next day. At most the price: exporting cannot pay more
     # than importing costs, or the plan would import to earn.
     export_price_eur_per_kwh: float = 0.07
-    # What a compressor start costs (EUR): its energy - a tank start puts some
-    # 0.4-0.5 kWh into the loops and plate exchanger before the tank gains
-    # anything, about 0.10 at the price - plus 0.15 for the wear of a start, a
-    # choice rather than a measurement. The plan then makes an extra start only
+    # What a compressor start costs the plan (EUR): a choice for few starts and
+    # their wear, not a measurement. The energy of a start is hardly in it: the
+    # plan prices its first step and ramp itself, and what that leaves out is
+    # 1-3 ct (real data, Sep-Dec 2026). The plan then makes an extra start only
     # where it saves about 1 kWh or keeps a promise.
     weight_switching: float = 0.25
     weight_temperature_slack: float = 1000.0

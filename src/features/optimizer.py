@@ -4815,16 +4815,12 @@ class MPCOptimizer:
                     # hot water runs with a quarter hour on the floor (real
                     # plan, 25 Oct 2026). A run the tank hands over is no start.
                     start_w = 0.0
+                    start_power_w = efficiency.start_power_w(zone_outdoor_c[k])
 
-                    if efficiency.start_step_power_w:
+                    if start_power_w:
                         start_w = (
-                            efficiency.start_step_power_w
-                            - draw_w(k, least_heat_w[k], reference_c)
-                        ) * (
-                            model.compressor_start[k]
-                            - model.tank_start[k]
-                            + model.tank_handover[k]
-                        )
+                            start_power_w - draw_w(k, least_heat_w[k], reference_c)
+                        ) * opened[k]
 
                     for point_w in np.linspace(0.0, max_heat_w, 7):
                         at_w = draw_w(k, point_w, reference_c)
