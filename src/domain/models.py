@@ -603,6 +603,15 @@ class HeatPumpCOPModel:
     # COP of 4 where the steady model gave 5.3). 0.0 until calibrated: planning
     # then costs that step on the power line too.
     start_step_power_w: float = 0.0
+    # Heating only: the same power at the outdoor temperatures starts were
+    # seen at (degC, rising), as steps never rising with the outdoor
+    # temperature (see HeatPumpCOPIdentifier._start_power): the compressor
+    # starts up faster in colder air (real data, 21 cold starts Oct-Dec 2026:
+    # 730 W below -2 degC, 610 W above 5). Interpolated between the
+    # temperatures seen, held beyond them. Empty until calibrated:
+    # start_step_power_w.
+    start_outdoor_c: tuple[float, ...] = ()
+    start_powers_w: tuple[float, ...] = ()
     # How long the compressor takes to reach its heat after a run in this mode
     # starts (s), read off the energy the start-up leaves short (see
     # BoilerThermalIdentifier._identify_heat_input_ramp) - from minute
@@ -787,6 +796,15 @@ class HeatPumpCOPModel:
         speed_hz = np.interp(T_outdoor, self.held_speed_outdoor_c, self.held_speed_hz)
 
         return float(self.speed_heat_w_at(speed_hz, T_outdoor))
+
+    def start_power_w(self, T_outdoor: float) -> float:
+        """The power (W) of a start's first step at this outdoor temperature,
+        see start_powers_w and start_step_power_w."""
+
+        if not self.start_powers_w:
+            return self.start_step_power_w
+
+        return float(np.interp(T_outdoor, self.start_outdoor_c, self.start_powers_w))
 
     def cop(self, T_outdoor: float, T_supply: float, heat_w=None) -> float:
         """Carnot COP scaled by eta_carnot - see

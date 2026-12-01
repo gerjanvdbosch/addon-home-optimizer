@@ -792,6 +792,22 @@ def test_the_start_up_is_read_only_from_runs_the_compressor_starts_for():
     assert power_w == pytest.approx(2000.0 * (1.0 - 400.0 / 900.0), rel=0.01)
 
 
+def test_the_start_power_of_cold_and_mild_starts_is_read_apart():
+    """Heating starts draw 2000 W over their first quarter hour below 5 degC
+    and 1500 W above 10: falling steps in the outdoor temperature."""
+
+    df = _start_up_rows(HeatPumpStates().heating, 1.0, at_speed=True)
+    outdoor_c = np.repeat(np.r_[np.full(6, 2.0), np.full(6, 12.0)], 70)
+    df["temperature"] = outdoor_c
+    df.loc[outdoor_c > 5.0, "P_el"] *= 0.75
+
+    at_c, power_w = HeatPumpCOPIdentifier(key="heating")._start_power(df)
+
+    assert np.interp([0.0, 2.0, 12.0, 15.0], at_c, power_w) == pytest.approx(
+        [2000.0, 2000.0, 1500.0, 1500.0]
+    )
+
+
 def test_heating_fit_reads_the_approach_growing_with_the_heat_off_the_speed(tmp_path):
     """A floor run's approaches shrink with its heat below the tank run's the
     DHW approach was fitted at. Read off the compressor's speed: the measured

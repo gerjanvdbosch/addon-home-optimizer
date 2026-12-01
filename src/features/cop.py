@@ -458,6 +458,9 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         power_ramp_s, power_offset_s = (
             self._power_ramp(df) if self.key == "dhw" else (0.0, None)
         )
+        start_outdoor_c, start_powers_w = (
+            self._start_power(df) if self.key == "heating" else ((), ())
+        )
         defrosts = self._defrost(df)
         df = self.prepare(df)
 
@@ -659,6 +662,8 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             held_speed_outdoor_c=held_outdoor_c,
             held_speed_hz=held_hz,
             start_step_power_w=start_step_power_w,
+            start_outdoor_c=start_outdoor_c,
+            start_powers_w=start_powers_w,
             start_ramp_seconds=start_ramp_seconds,
             start_shortfall_at_zero_outdoor_j=shortfall_at_zero_j,
             start_shortfall_per_outdoor_j_per_k=shortfall_per_k_j,
@@ -1407,6 +1412,47 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             else 0.0,
             restart_share,
         )
+
+    def _start_power(
+        self, df: pd.DataFrame
+    ) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        """The falling steps of HeatPumpCOPModel.start_powers_w and the outdoor
+        temperatures of them: per run the compressor starts for, its mean
+        power over the first planning step, as for start_step_power_w. Empty
+        without enough such runs."""
+
+        df = self._minute_readings(df)
+
+        if "temperature" not in df:
+            return (), ()
+
+        outdoor_c = pd.to_numeric(df["temperature"], errors="coerce").ffill().to_numpy()
+        power_w = df["P_el"].to_numpy(dtype=float)
+        running = (df["state"] == self.mode).to_numpy(dtype=bool)
+        seconds = elapsed_seconds(df)
+        step_s = MPCConfig().step_hours * 3600.0
+        starts = []
+
+        for start in np.flatnonzero(self._cold_starts(df)):
+            since = seconds - seconds[start]
+            first = (since >= 0.0) & (since < step_s)
+
+            if (
+                since[-1] < step_s
+                or not running[first].all()
+                or np.isnan(outdoor_c[start])
+                or np.isnan(power_w[first]).any()
+            ):
+                continue
+
+            starts.append((outdoor_c[start], power_w[first].mean()))
+
+        if len(starts) < BoilerThermalIdentifier.MIN_RAMP_RUNS:
+            return (), ()
+
+        at_c, power = np.array(sorted(starts)).T
+
+        return self._falling_steps(pd.Series(at_c), pd.Series(power))
 
     def _minute_readings(self, df: pd.DataFrame) -> pd.DataFrame:
         """The readings as loaded, in time order, one per time: the rates
