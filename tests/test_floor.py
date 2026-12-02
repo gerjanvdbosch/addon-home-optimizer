@@ -56,23 +56,26 @@ def _identifier() -> FloorCircuitIdentifier:
     return FloorCircuitIdentifier(52.0, 5.0, Path("."))
 
 
-def test_fit_recovers_the_curve_and_the_floor():
+def test_fit_recovers_the_floor_and_holds_the_supply_flat():
+    """Runs on a weather curve still give a flat supply at their mean: the
+    setpoint is the plan's or the room's, not the weather's, and a slope
+    fitted on some weeks read the next no better (real data, Sep-Dec 2026)."""
+
     # The first and the last run are cut off by the edges of the data.
     lengths = [8, 12, 16, 10, 20, 6, 14, 18]
     rows = _runs(lengths, np.random.default_rng(3))
     model = _identifier().fit(rows)
     supply = rows.loc[rows["settled"], "T_supply"]
 
-    assert model.supply_per_outdoor_k == pytest.approx(SUPPLY_PER_OUTDOOR_K, abs=0.05)
-    assert model.supply_at_zero_outdoor_c == pytest.approx(SUPPLY_AT_ZERO_C, abs=0.5)
+    assert model.supply_per_outdoor_k == 0.0
+    assert model.supply_at_zero_outdoor_c == pytest.approx(supply.mean())
     assert model.conductance_w_per_k == pytest.approx(CONDUCTANCE_W_PER_K, rel=0.05)
     # The coolest supply its runs held, near their coolest but not one outlier.
     assert supply.min() < model.min_supply_c < supply.median()
 
 
-def test_one_run_gives_a_flat_curve_at_its_supply():
-    """One run sits at one outdoor temperature: it shows the floor, but no
-    slope for the curve."""
+def test_one_run_shows_the_floor():
+    """One run sits at one outdoor temperature: it shows the floor."""
 
     rows = _runs([14], np.random.default_rng(4))
     model = _identifier().fit(rows)
@@ -121,8 +124,9 @@ def test_a_run_through_part_of_the_loops_takes_their_share_of_the_pipes():
 
 
 def test_cooling_fit_reads_runs_that_take_heat_from_the_floor():
-    """Cooling runs mirror heating ones: supply below the mass, heat negative,
-    and a warmer day on a colder supply. The same floor comes out."""
+    """Cooling runs mirror heating ones: supply below the mass, heat negative.
+    The same floor comes out; the supply flat at the runs' mean, the plan's
+    own choice rather than a curve of the heat pump's."""
 
     rows = _runs([8, 12, 16, 10, 20, 6, 14, 18], np.random.default_rng(3))
     rows["T_out"] = 35.0 - rows["T_out"]
@@ -133,7 +137,10 @@ def test_cooling_fit_reads_runs_that_take_heat_from_the_floor():
     model = identifier.fit(rows)
 
     assert identifier.name == "space_cooling"
-    assert model.supply_per_outdoor_k == pytest.approx(SUPPLY_PER_OUTDOOR_K, abs=0.05)
+    assert model.supply_per_outdoor_k == 0.0
+    assert model.supply_at_zero_outdoor_c == pytest.approx(
+        rows.loc[rows["settled"], "T_supply"].mean()
+    )
     assert model.conductance_w_per_k == pytest.approx(CONDUCTANCE_W_PER_K, rel=0.05)
     assert model.heat_w(30.0, 20.0) < 0.0
     # Nothing bounds a cooling supply from below but the dew point.

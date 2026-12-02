@@ -507,6 +507,16 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
     # With it the living room was predicted to 0.120 K against 0.123 K on the
     # thirds left out, better on each.
     MAX_UA_CEILING_W_PER_M2_K = 6.0
+
+    # The wind's share of the envelope (see
+    # BuildingThermalModel.ua_wind_w_per_k_per_m_s): wind through a window
+    # ajar drives Q = 0.025 A U (m3/s; BS 5925, single-sided, A its opening in
+    # m2), so a tilted window's 0.2 m2 some 6 W/K per m/s at rho * c_p 1200
+    # J/m3K, a closed envelope's leaks less. At most 10 W/K per m/s, some 30
+    # m3/h - beyond it windows wide open, which ua_window_w_per_k holds.
+    # Started at none.
+    MAX_UA_WIND_W_PER_K_PER_M_S = 10.0
+    INITIAL_UA_WIND_W_PER_K_PER_M_S = 0.0
     INITIAL_UA_CEILING_W_PER_M2_K = 3.0
 
     # The windows opened overnight (see BuildingThermalModel.ua_window_w_per_k):
@@ -911,6 +921,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         "ua_living_air_w_per_k",
         "horizon_east_deg",
         "horizon_west_deg",
+        "ua_wind_w_per_k_per_m_s",
     )
 
     @staticmethod
@@ -942,6 +953,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
                 model.ua_living_air_w_per_k,
                 model.horizon_east_deg,
                 model.horizon_west_deg,
+                model.ua_wind_w_per_k_per_m_s,
             ]
         )
 
@@ -1007,6 +1019,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             horizon_east_deg=float(x[23]),
             horizon_west_deg=float(x[24]),
             ua_ground_w_per_k=self.ua_ground_w_per_k,
+            ua_wind_w_per_k_per_m_s=float(x[25]),
         )
 
     def load(self, path) -> None:
@@ -1944,6 +1957,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
                 self.MIN_UA_LIVING_AIR_W_PER_M2_K * ceiling_m2,
                 0.0,
                 0.0,
+                0.0,
             ]
         )
 
@@ -1975,6 +1989,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
                 # No glazing in the thermostat's room, nothing to hide.
                 max_horizon,
                 max_horizon,
+                self.MAX_UA_WIND_W_PER_K_PER_M_S,
             ]
         )
 
@@ -2007,6 +2022,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
                 self.INITIAL_UA_LIVING_AIR_W_PER_M2_K * ceiling_m2,
                 self.INITIAL_HORIZON_DEG,
                 self.INITIAL_HORIZON_DEG,
+                self.INITIAL_UA_WIND_W_PER_K_PER_M_S,
             ]
         )
 
@@ -2489,8 +2505,10 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
 
             # Wind drives air through the envelope, and the heat that carries
             # scales with wind speed times the indoor-outdoor difference. The
-            # model has no such term: its envelope conductance holds the mean
-            # infiltration. Were that too little, the error would slope with
+            # model has it only through a window ajar overnight (see
+            # BuildingThermalModel.ua_wind_w_per_k_per_m_s): by day its
+            # envelope conductance holds the mean infiltration. Were that too
+            # little, the error would slope with
             # wind x drive beyond what the drive alone explains - so both are
             # fitted together, and only the wind's own slope is judged.
             #
@@ -2611,7 +2629,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         (see physics.envelope_conductance_w_per_k); None for a constant
         envelope, exactly as before it."""
 
-        if not model.ua_window_w_per_k:
+        if not (model.ua_window_w_per_k or model.ua_wind_w_per_k_per_m_s):
             return None
 
         return ScheduledSystem(
@@ -2622,10 +2640,18 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
     def _envelope(model: BuildingThermalModel, prepared: pd.DataFrame) -> np.ndarray:
         """The envelope's conductance (W/K) at each row of a prepared frame."""
 
+        # A gap in the wind's record the wind around it.
+        wind = (
+            prepared["wind_m_per_s"].ffill().bfill().fillna(0.0)
+            if "wind_m_per_s" in prepared
+            else 0.0
+        )
+
         return envelope_conductance_w_per_k(
             model,
             prepared["T_out_day"].to_numpy(dtype=float),
             prepared["hour"].to_numpy(dtype=float),
+            np.asarray(wind, dtype=float),
         )
 
     def room_heat_habit(self, df: pd.DataFrame, now: datetime) -> pd.DataFrame:

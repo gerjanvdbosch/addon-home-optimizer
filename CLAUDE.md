@@ -24,6 +24,9 @@ Guidelines for coding agents in this repository.
   simultaneous.
 * DHW also heats the space; perform DHW after cooling to avoid condensation.
 * A started DHW run must be completed in one run, never interrupted.
+* Limits (least heat, minimum supply, runtimes) must hold in all weather, warm and cold.
+* In auto-adaptive mode, run at least power, where the heat pump is most efficient;
+  more only where solar surplus or a cheap hour outweighs the efficiency loss.
 
 ### Boiler
 
@@ -52,10 +55,20 @@ Guidelines for coding agents in this repository.
   logically separated where this adds value.
 * The discrete implementation must retain the same physical meaning as the continuous
   formulation.
+* Fit only what the data identifies; otherwise hold it (e.g. at zero), never force it.
+* No fixed clock hours for household habits; fit or measure them.
+
+## Optimization
+
+* Every plan that reaches the state must be sound, also after a time limit.
+* Store heat only where it clearly pays after its extra losses; value heat left at the
+  horizon end by what it still saves later.
+* Keep the whole horizon exact; no coarse or averaged far steps.
 
 ## Validation
 
-* Test new or modified models on independent data when available.
+* Test new or modified models walk-forward on independent data, over the horizon the
+  plan relies on (not only the fit window); a new term must beat the simpler model there.
 * Check not only the fit but also physical plausibility, conservation laws, and edge
   cases.
 * A better fit is not evidence of a better physical model.

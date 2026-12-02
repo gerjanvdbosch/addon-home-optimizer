@@ -181,12 +181,14 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
     def fit(self, rows: pd.DataFrame) -> FloorCircuitModel:
         """The model from this mode's run readings (see runs()).
 
-        The heating curve: supply = a + b * T_outdoor, over settled readings.
-        Flat at their mean supply when the runs do not show the slope - a
-        supply rising with the outdoor temperature, or a slope within its own
-        standard error, says the outdoor range was too narrow, not that the
-        curve is shaped that way. Cooling too: a warmer day asks for a colder
-        supply, as a colder one asks for a warmer supply while heating.
+        The supply: flat at the settled readings' mean. Its setpoint is the
+        plan's (see MPCOptimizer._add_space_heating), or the heat pump's from
+        the room (auto-adaptive), not a weather curve: heating runs since 15
+        Sep 2026 held 25.5 degC at 0 degC outdoor and 25.8 at 10, a slope
+        whose sign flipped with the weeks fitted on (+0.05 up to 1 Nov, -0.05
+        up to 15 Nov) and that read the weeks after no better than the mean
+        (1.03 against 1.03 K, 1.32 against 1.18). Cooling's the setpoints the
+        plan chose. DHW has none: its supply follows the tank.
         The floor: Q = G (supply - T_mass), a conductance from the supply
         water to the mass, through the origin because no heat flows at no
         temperature difference. It covers both the pipes warming the screed
@@ -201,23 +203,7 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
         if settled.empty:
             raise ValueError(f"{self.label} needs at least one settled run.")
 
-        slope, intercept = 0.0, float(settled["T_supply"].mean())
-
-        if len(settled) > 3 and settled["T_out"].nunique() > 1:
-            (fit_slope, fit_intercept), covariance = np.polyfit(
-                settled["T_out"], settled["T_supply"], 1, cov=True
-            )
-
-            if 0.0 >= fit_slope and np.sqrt(covariance[0, 0]) < -fit_slope:
-                slope, intercept = float(fit_slope), float(fit_intercept)
-            else:
-                logger.warning(
-                    "%s: supply slope %.2f K/K not shown by these "
-                    "runs - a flat curve at their mean supply %.1f degC.",
-                    self.label,
-                    fit_slope,
-                    intercept,
-                )
+        intercept = float(settled["T_supply"].mean())
 
         lift = (settled["T_supply"] - settled["T_mass"]).to_numpy(dtype=float)
         heat = settled["Q_floor_w"].to_numpy(dtype=float)
@@ -226,7 +212,7 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
         held_c = settled.loc[settled["held"], "T_supply"]
         model = FloorCircuitModel(
             supply_at_zero_outdoor_c=intercept,
-            supply_per_outdoor_k=slope,
+            supply_per_outdoor_k=0.0,
             conductance_w_per_k=0.0,
             min_heat_w=float(np.quantile(np.abs(heat), self.MIN_HEAT_QUANTILE)),
             max_heat_w=float(np.quantile(np.abs(heat), self.MAX_HEAT_QUANTILE)),

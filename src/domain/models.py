@@ -443,6 +443,23 @@ class BuildingThermalModel:
     window_open_hour: float = 23.0
     window_close_hour: float = 7.0
     window_hour_spread_h: float = 1.0
+    # Wind through a window left ajar overnight - a bedroom's, every night of
+    # the year (see physics.envelope_conductance_w_per_k): what each m/s of
+    # wind adds to the envelope's conductance (W/K per m/s, the air's rho *
+    # c_p times the airflow it drives through the opening) in the windows'
+    # hours. Without it the envelope held the mean: free rollouts from the
+    # evening's run end, 28 nights 27 Oct-1 Dec 2026, the living room at 07:00
+    # 0.025 K too warm per km/h of the night's wind (r 0.71) and none per K
+    # of the indoor-outdoor difference (r 0.00) - 0.3 K too warm on the windy
+    # nights of 25 Nov and 30 Nov-1 Dec. Fitted up to 15 Nov and scored on
+    # the fortnight after: 3.9 W/K per m/s, those nights 0.190 -> 0.145 K off
+    # at 07:00, the living room 0.093 -> 0.088 K and the rest 0.082 -> 0.080
+    # K over 6 h; at every hour the wind instead, 2.1, and half that gain.
+    # Fitted up to 1 Nov - before the living-only runs (see
+    # BuildingThermalIdentifier.calibrate), the base 0.33 K off already -
+    # 7.0, the rest 0.083 -> 0.073 but the living room 0.118 -> 0.135 K.
+    # Zero is none - and a model saved before it.
+    ua_wind_w_per_k_per_m_s: float = 0.0
 
 
 # Exact by definition of the Kelvin scale (0 degC = 273.15 K) - used

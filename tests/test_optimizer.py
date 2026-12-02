@@ -1296,6 +1296,37 @@ def test_a_pause_is_filled_where_cheaper_with_no_time_left():
     assert cost == pytest.approx(filled_cost)
 
 
+def test_a_plan_that_misses_the_band_is_never_handed_on(monkeypatch):
+    """A solve stopped at its time limit can hand on a plan that misses the
+    zone's band where a run would meet it - the floor off, or broken off too
+    soon (2 Dec 2026: 68.7 EUR against 1.30). The program's relaxation is no
+    help then: it spreads the zone over the whole horizon at a fifth on,
+    every step under any share that would make a run of it. With no time
+    left for any move, the search still comes back with a plan that meets
+    the band: the run a thermostat that sees ahead would make."""
+
+    num_steps = len(SOLAR_FORECAST_W)
+    off = (0,) * num_steps
+    monkeypatch.setattr(
+        MPCOptimizer, "_relaxed_zone", staticmethod(lambda *_: [0.2] * num_steps)
+    )
+    data = replace(_zone_input(), previous_space_on=off, previous_tank_on=off)
+    optimizer = MPCOptimizer(
+        THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL, building_model=BUILDING_MODEL
+    )
+    tank = optimizer._tank_setting(data)
+    missed = optimizer._held_result(data, tank, (off, off, off))
+
+    assert missed.zone_below_band_k > 0.1
+
+    plan, cost, held = optimizer._search(data, tank, time.monotonic(), (off, off, off))
+    result = optimizer._held_result(data, tank, plan)
+
+    assert any(plan[0])
+    assert result.zone_below_band_k == pytest.approx(0.0, abs=1e-3)
+    assert cost < missed.objective_value
+
+
 @pytest.mark.parametrize("sun", [False, True])
 def test_the_heat_left_at_the_end_counts_for_the_night_after(sun):
     """The heat a plan leaves at its end is worth what the house, left alone,
@@ -1332,6 +1363,44 @@ def test_the_heat_left_at_the_end_counts_for_the_night_after(sun):
     )._build_model(data)
 
     assert (model.zone_end_heat_kwh.ub > 0.0) == sun
+
+
+def test_the_heat_left_at_the_end_counts_for_the_day_after_too():
+    """Heat still in the house at dawn beyond the room's shortfall then holds
+    the room up through the day after and saves its run: capped at dawn's
+    shortfall alone, a plan running on its last day lost the credit for heat
+    that a long run the day before, losing more of it to the night, kept -
+    and heated on today (real data, 2 Dec 2026)."""
+
+    num_steps = 24  # two days of two hours
+
+    def credit_kwh(day_after_c: float) -> float:
+        target = [10.0] * num_steps
+        target[16] = 20.0  # the last day's dawn
+        target[17:22] = [day_after_c] * 5
+        sun_w = [0.0] * num_steps
+        sun_w[4:8] = sun_w[16:20] = [500.0] * 4
+        data = _zone_input(
+            solar_forecast_w=[0.0] * num_steps,
+            target_temperature_top=(10.0,) * num_steps,
+            outdoor_temperature_forecast=(0.0,) * num_steps,
+            zone_state=_zone_state(20.5, 21.0),
+            zone_target_temperature=tuple(target),
+            zone_minimum_temperature=tuple(target),
+            zone_internal_gain_w=(0.0,) * num_steps,
+            zone_living_sun_w=tuple(sun_w),
+            zone_rest_sun_w=(0.0,) * num_steps,
+        )
+        model = MPCOptimizer(
+            THERMAL_MODEL,
+            MPCConfig(step_hours=2.0),
+            cop_model=COP_MODEL,
+            building_model=BUILDING_MODEL,
+        )._build_model(data)
+
+        return model.zone_end_heat_kwh.ub
+
+    assert credit_kwh(20.0) > credit_kwh(10.0) > 0.0
 
 
 @pytest.mark.parametrize("defrosts", [False, True])

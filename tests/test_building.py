@@ -2061,6 +2061,25 @@ def test_the_windows_open_overnight_on_warm_days_only():
     assert envelope_conductance_w_per_k(TRUE_MODEL, 25.0, 2.0) == pytest.approx(ua)
 
 
+def test_the_wind_drives_air_through_the_window_left_ajar_overnight():
+    """Each m/s of wind adds its conductance in the windows' hours, on cold
+    days too; none by day, none in a model saved before it."""
+
+    model = replace(
+        TRUE_MODEL,
+        ua_wind_w_per_k_per_m_s=5.0,
+        window_open_hour=22.0,
+        window_close_hour=6.0,
+        window_hour_spread_h=0.25,
+    )
+    ua = TRUE_MODEL.ua_envelope_w_per_k
+
+    assert envelope_conductance_w_per_k(
+        model, [5.0, 5.0], [14.0, 2.0], [4.0, 4.0]
+    ) == pytest.approx([ua, ua + 20.0], abs=1e-3)
+    assert envelope_conductance_w_per_k(TRUE_MODEL, 5.0, 2.0, 4.0) == pytest.approx(ua)
+
+
 def test_the_day_the_windows_follow_is_the_last_24_hours():
     prepared = _identifier().prepare(_raw_frame())
     expected = prepared.set_index("time")["T_out"].rolling("24h").mean()
