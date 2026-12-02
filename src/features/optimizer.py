@@ -1260,6 +1260,12 @@ class MPCOptimizer:
             highs.setOptionValue(option, value)
 
         prices: dict[tuple, float] = {}
+        # Per plan priced, how far each step misses the zone's band (K): the
+        # slack below it heating, the excess above it cooling (see
+        # _add_space_heating).
+        promise = model.zone_excess if data.zone_cooling else model.zone_slack
+        promised = [columns.get(id(promise[k])) for k in range(num_steps)]
+        misses: dict[tuple, list[float]] = {}
 
         def held_to(plan) -> float:
             """The program with the plan's on/off steps held, solved: its
@@ -1277,6 +1283,11 @@ class MPCOptimizer:
 
             if highs.getModelStatus() != highspy.HighsModelStatus.kOptimal:
                 return math.inf
+
+            solution = highs.getSolution().col_value
+            misses[plan] = [
+                solution[column] if column is not None else 0.0 for column in promised
+            ]
 
             return highs.getInfo().objective_function_value
 
@@ -1389,6 +1400,70 @@ class MPCOptimizer:
 
             return plan
 
+        def just_in_time() -> tuple:
+            """The plan a thermostat that sees ahead makes: the zone off but
+            where the band is missed, each miss in turn met by a run that ends
+            there, as short as meets the band up to it - the tank planned
+            around. No previous plan or program in it, so a plan a solve
+            stopped at its limit carried on - one long run where a run each
+            day does, or a run broken off and missing the band - is never
+            what the plan falls back to: such a plan is a local optimum, as
+            the moves below shorten one day's run only with the next day's
+            band missed (real data, 2 Dec 2026: the host's plan heated on to
+            22:15 and missed 17:00's band, 68.7 EUR, against 1.30 solved
+            through; this plan 1.80 before the moves). A miss more heat cannot
+            meet is left, and the next looked for past it."""
+
+            def ending(zone: list[int], v: int, steps: int) -> list[int]:
+                return zone[: v - steps] + [1] * steps + zone[v:]
+
+            def met(zone: list[int], v: int) -> tuple[tuple, bool]:
+                plan = repaired(around(zone))
+                missed = misses.get(plan) if price(plan) < math.inf else None
+
+                return plan, missed is not None and max(
+                    missed[: v + 1]
+                ) <= ZONE_BOUND_MARGIN_K
+
+            zone = [0] * num_steps
+            plan, _ = met(zone, 0)
+            after = -1
+
+            while plan in misses:
+                v = next(
+                    (
+                        k
+                        for k, miss in enumerate(misses[plan])
+                        if k > after and miss > ZONE_BOUND_MARGIN_K and not plan[0][k]
+                    ),
+                    None,
+                )
+
+                if v is None:
+                    break
+
+                # The shortest run that meets the band up to v, by bisection:
+                # the more heat before v, the less it misses.
+                shortest, longest = 1, v
+                plan, enough = met(ending(zone, v, longest), v)
+
+                if enough:
+                    while shortest < longest:
+                        middle = (shortest + longest) // 2
+
+                        if met(ending(zone, v, middle), v)[1]:
+                            longest = middle
+                        else:
+                            shortest = middle + 1
+
+                    plan, _ = met(ending(zone, v, longest), v)
+                else:
+                    after = v
+
+                zone = list(plan[0])
+
+            return plan
+
         on = self._relaxed_zone(model, solver)
         previous = repaired(
             (
@@ -1398,7 +1473,7 @@ class MPCOptimizer:
             )
         )
         cheapest = min(
-            [repaired(planned), previous]
+            [repaired(planned), previous, just_in_time()]
             + [
                 repaired(around(zone))
                 for zone in (
@@ -4373,13 +4448,13 @@ class MPCOptimizer:
         # left alone would hold (kWh): it makes up heat the next plan would
         # otherwise have to make, so it is worth what making it then costs
         # (see _build_objective) - but only as much as the next plan would
-        # have to deliver to bring the thermostat's room, left alone, to its
-        # wanted temperature at the end, through the loops this plan's runs
-        # go through: a closed floor's shortfall is no heat any plan makes
-        # (see zone_heat_shortfall_j). Beyond that no plan needs it, and none
-        # where the room ends warm enough. Left at nothing, a plan let the
-        # floor run down towards its end whatever the day after needs.
-        # Heating only.
+        # have to deliver to hold the thermostat's room, left alone, at its
+        # wanted temperature through the day after, through the loops this
+        # plan's runs go through: a closed floor's shortfall is no heat any
+        # plan makes (see zone_heat_shortfall_j). Beyond that no plan needs
+        # it, and none on a day the room stays warm enough. Left at nothing, a
+        # plan let the floor run down towards its end whatever the day after
+        # needs. Heating only.
         #
         # Judged at the end itself, a room ending above its night's target
         # made that heat worth nothing, though the house left alone cools on
@@ -4390,6 +4465,16 @@ class MPCOptimizer:
         # alone through the night, the day after taken as the plan's last
         # day at the same hours (no forecast reaches further), and the heat
         # the plan leaves counted as far as it is still there then.
+        #
+        # Capped at dawn's shortfall alone, heat still there at dawn beyond it
+        # counted for nothing, though it holds the room up through the day and
+        # saves the day's run: a plan with a run on its last day, leaving 26
+        # kWh at dawn against a shortfall of 19.9, lost the credit for 6 of
+        # them, a plan heating on today to 21.3 degC and none tomorrow - more
+        # heat lost to the night - for 2.7. The long run came out 8 cent the
+        # cheaper, held back only by the comfort ceiling, and that near tie
+        # took the solve 55-72 s on the Mac where it took 13-20 s without
+        # (real data, 2 Dec 2026; the Pi cut every morning's solve off).
         if not cooling:
             last = num_steps - 1
             capacities = zone_heat_capacities(building)
@@ -4428,16 +4513,24 @@ class MPCOptimizer:
                 1.0 - defrost_w[dawn] / least_w
             )
 
+            # The most the house left alone falls short from dawn through the
+            # rest of the day after, the plan's last day's hours again.
+            state, need_j = dawn_state, 0.0
+
+            for k in range(dawn, last + 1):
+                need_j = max(
+                    need_j,
+                    zone_heat_shortfall_j(
+                        building, state, float(target_c[k]), living_fraction[k]
+                    ),
+                )
+                a_d, b_d = zone_step(k)
+                state = a_d @ state + b_d @ inputs_at(k, 0.0, 0.0)
+
             model.zone_end_heat_kwh = pyo.Var(
                 bounds=(
                     -ZONE_BOUND_MARGIN_K * float(np.sum(capacities)) / J_PER_KWH,
-                    zone_heat_shortfall_j(
-                        building,
-                        dawn_state,
-                        float(target_c[dawn]),
-                        living_fraction[dawn],
-                    )
-                    / J_PER_KWH,
+                    need_j / J_PER_KWH,
                 )
             )
             model.zone_constraints.add(

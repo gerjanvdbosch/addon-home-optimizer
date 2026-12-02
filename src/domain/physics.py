@@ -317,7 +317,7 @@ def night_share(local_hour, start_hour: float, end_hour: float, spread_h: float)
 
 
 def envelope_conductance_w_per_k(
-    model: BuildingThermalModel, day_outdoor_c, local_hour
+    model: BuildingThermalModel, day_outdoor_c, local_hour, wind_m_per_s=0.0
 ):
     """The envelope's conductance (W/K) at a local hour of the day (0-24), on
     a day whose mean outdoor temperature (deg C, over the last 24 hours) is
@@ -328,7 +328,9 @@ def envelope_conductance_w_per_k(
     them to cool the house down - and in the hour, around the household's
     own times of opening and closing them. Their other airing, irregular (a
     bedroom window on an autumn night), is the rooms' heat habit's (see
-    BuildingThermalIdentifier.room_heat_habit)."""
+    BuildingThermalIdentifier.room_heat_habit). And the wind's through a
+    window left ajar overnight, whatever the day, at wind_m_per_s (m/s) in
+    the same hours (see BuildingThermalModel.ua_wind_w_per_k_per_m_s)."""
 
     nights = expit(
         (np.asarray(day_outdoor_c, dtype=float) - model.window_half_day_c)
@@ -341,7 +343,13 @@ def envelope_conductance_w_per_k(
         model.window_hour_spread_h,
     )
 
-    return model.ua_envelope_w_per_k + model.ua_window_w_per_k * nights * open_now
+    return (
+        model.ua_envelope_w_per_k
+        + model.ua_window_w_per_k * nights * open_now
+        + model.ua_wind_w_per_k_per_m_s
+        * np.asarray(wind_m_per_s, dtype=float)
+        * open_now
+    )
 
 
 def zone_state_space(
