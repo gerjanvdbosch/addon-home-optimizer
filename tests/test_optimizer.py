@@ -545,6 +545,21 @@ def test_a_run_past_its_minimum_runtime_is_finished_not_split():
     assert not any(around_zone.heat_pump_w[: num_steps - 2])
 
 
+def test_a_tank_plan_after_another_is_the_plan_made_afresh():
+    """plan_tank keeps the values of its last plan past where the zones
+    differ: the plan around a zone is the same after any other - also after
+    one that handed the compressor to the tank where this one starts it."""
+
+    num_steps = len(SOLAR_FORECAST_W)
+    data = _make_input(target_temperature_top=(10.0,) * 20 + (50.0,) * 4)
+    optimizer = MPCOptimizer(THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL)
+    zones = [[1] * run + [0] * (num_steps - run) for run in (12, 2)] + [[0] * num_steps]
+    tank = optimizer._tank_setting(data)
+
+    for zone in zones + zones[::-1]:
+        assert plan_tank(tank, zone) == plan_tank(optimizer._tank_setting(data), zone)
+
+
 def test_the_tank_does_not_take_the_compressor_back_from_the_zone():
     """A block that hands the compressor to the zone does not come back in
     that run: the next block waits until the compressor has paused."""
@@ -1194,6 +1209,23 @@ def test_the_plans_search_is_never_dearer_than_the_programs_plan():
 
     assert plan is not None
     assert cost <= result.objective_value + (PLAN_HOLD_EUR if held else 1e-6)
+
+
+def test_a_program_without_a_plan_leaves_the_plan_to_the_search(monkeypatch):
+    """A program that finds no plan in its time still gives a plan: the
+    search's, priced exactly (3 Dec 2026: a run under way, the solve stopped
+    with none and the house stayed on its previous plan)."""
+
+    def no_plan(*_):
+        raise RuntimeError("MPC optimization failed")
+
+    monkeypatch.setattr(MPCOptimizer, "_solve_with_zone", no_plan)
+    result = MPCOptimizer(
+        THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL, building_model=BUILDING_MODEL
+    ).solve(_zone_input())
+
+    assert result.zone_below_band_k == pytest.approx(0.0, abs=1e-3)
+    assert any(result.space_schedule)
 
 
 @pytest.mark.parametrize(("pause", "holds"), [(1, False), (2, True)])
@@ -4137,6 +4169,97 @@ def test_a_run_from_off_moves_what_the_supply_floor_brings_into_a_cold_floor():
 
     assert under_way.space_schedule[0]
     assert under_way.space_heat_w[0] == pytest.approx(least_w + 800.0, abs=100.0)
+
+
+def test_a_start_meets_the_floor_the_plan_has_warmed():
+    """A start's excess is the plan's own floor's: a run that warmed the floor
+    hours before leaves a later start less to lift than the floor left alone
+    would, and the plan moves exactly what that floor asks for (3 Dec 2026: a
+    start a day ahead planned 1.4 kW above the least for 6 hours, its floor
+    missing today's run)."""
+
+    model = replace(
+        COP_MODEL,
+        speed_heat_w=(600.0, 75.0, -5.0, 2.0),
+        held_speed_outdoor_c=(4.0, 8.0),
+        held_speed_hz=(26.0, 26.0),
+    )
+    # Over a 20 degC floor 800 W more than the least.
+    supply_c = 20.2 + (model.held_heat_w(5.0) + 800.0) / HEATING.conductance_w_per_k
+    optimizer = MPCOptimizer(
+        THERMAL_MODEL,
+        MPCConfig(),
+        cop_model=COP_MODEL,
+        building_model=TWO_NODE,
+        floor_circuit_model=replace(HEATING, min_supply_c=supply_c),
+        space_cop_model=model,
+    )
+
+    def second_start_w(first_run: bool, tank_first: bool = False) -> float:
+        built = optimizer._build_model(_cold_day(steps=48), held=True)
+
+        for k in built.K:
+            built.space_on[k].fix(int(first_run and 4 <= k < 16 or 24 <= k < 32))
+            built.boiler_on[k].fix(int(tank_first and 21 <= k < 24))
+
+        Highs().solve(built)
+
+        return pyo.value(built.q_space_w[25])
+
+    assert second_start_w(True) < second_start_w(False) - 100.0
+    # A run the tank hands to the zone meets the same floor as a start (3 Dec
+    # 2026: counted from starts only, the plan put the tank first to run the
+    # zone on its cold floor at the least).
+    assert second_start_w(False, tank_first=True) == pytest.approx(
+        second_start_w(False), abs=10.0
+    )
+
+    # In frost the floor takes the defrosts' loss too: a run's floor stays
+    # cold for longer, and the supply floor lifts its heat all the while
+    # (3 Dec 2026: the start's window closed hours early, the plan's supply
+    # 0.25 K under the floor's least). Over the 20 degC floor 400 W more than
+    # the least, for a window that ends within the run.
+    frost_supply_c = (
+        20.2 + (model.held_heat_w(5.0) + 400.0) / HEATING.conductance_w_per_k
+    )
+    frosting = MPCOptimizer(
+        THERMAL_MODEL,
+        MPCConfig(),
+        cop_model=COP_MODEL,
+        building_model=TWO_NODE,
+        floor_circuit_model=replace(HEATING, min_supply_c=frost_supply_c),
+        space_cop_model=replace(
+            model,
+            defrost_max_rate_per_h=2.0,
+            defrost_half_outdoor_c=6.0,
+            defrost_width_k=1.0,
+            defrost_heat_j=1.8e6,
+        ),
+    )
+    built = frosting._build_model(_cold_day(steps=48), held=True)
+
+    for k in built.K:
+        built.space_on[k].fix(int(4 <= k < 40))
+        built.boiler_on[k].fix(0)
+
+    Highs().solve(built)
+
+    assert min(pyo.value(built.space_supply_c[k]) for k in range(5, 40)) >= (
+        frost_supply_c - 0.01
+    )
+
+    # The search prices a plan with a cold start at its exact cost: the
+    # floor's choices left to the relaxation, its run's heat sat between the
+    # least and the floor's lift, a plan 2 ct under its cost (3 Dec 2026).
+    data = _cold_day(steps=48)
+    tank = optimizer._tank_setting(data)
+    off = (0,) * 48
+    plan = (tuple(int(4 <= k < 16) for k in range(48)), off, off)
+    searched, cost, _ = optimizer._search(data, tank, time.monotonic(), plan)
+
+    assert cost == pytest.approx(
+        optimizer._held_result(data, tank, searched).objective_value, abs=1e-6
+    )
 
 
 def test_in_frost_a_run_heats_the_tank_less_by_what_defrosts_take_back():
