@@ -16,11 +16,11 @@ from domain.jobs import OptimizeConfig
 from domain.models import BoilerThermalModel, FloorCircuitModel, HeatPumpCOPModel
 from domain.mpc import MPCConfig, MPCInput, MPCResult
 from domain.physics import (
-    CP_WATER_J_PER_KG_K,
-    RHO_WATER_KG_PER_L,
     ground_temperature_c,
     indoor_dew_point_c,
     mains_water_temperature_c,
+    water_j_per_k,
+    water_w_per_k,
     zone_observations,
 )
 from domain.sensors import SensorReference
@@ -392,8 +392,7 @@ class Optimization:
             hot_water_c,
             mains_c,
             lambda since: (
-                tap.drawn_j(draws, since)
-                / (thermal_model.volume_l * RHO_WATER_KG_PER_L * CP_WATER_J_PER_KG_K)
+                tap.drawn_j(draws, since) / water_j_per_k(thermal_model.volume_l)
             ),
             now,
         )
@@ -663,9 +662,6 @@ class Optimization:
             ),
         )
 
-        if optimize_config.explain:
-            self.explain_dhw_plan(optimizer, planned, result, forecast_times)
-
         # Saved with the plan, not before the solve: a cold solve takes a
         # minute, and in it the dashboard drew this estimate's mass, the zone
         # left alone, beside the previous plan's floor runs.
@@ -725,7 +721,6 @@ class Optimization:
             "electrical_power_w",
             "space_electrical_w",
             "electricity_step_kwh",
-            "grid_step_kwh",
         }
     )
 
@@ -1118,20 +1113,6 @@ class Optimization:
 
         return False, None, max(0.0, (now - idle_start).total_seconds() / 3600.0)
 
-    @staticmethod
-    def dhw_runs(schedule: tuple[int, ...]) -> list[tuple[int, int]]:
-        """(first, last) step of each planned run."""
-
-        runs: list[list[int]] = []
-
-        for k, on in enumerate(schedule):
-            if on and runs and runs[-1][1] == k - 1:
-                runs[-1][1] = k
-            elif on:
-                runs.append([k, k])
-
-        return [(first, last) for first, last in runs]
-
     def _price(
         self,
         key: Literal["import", "export"],
@@ -1232,90 +1213,8 @@ class Optimization:
 
         return tuple(np.where(missing, forecast, prices).tolist())
 
-    @classmethod
-    def dhw_summary(
-        cls,
-        result: MPCResult,
-        times: list[datetime],
-        optimizer: MPCOptimizer,
-        data: MPCInput,
-    ) -> str:
-        """What a hot water plan does and what it expects that to cost, per
-        local day: each run's time and end temperature, the day's electricity
-        and how much of it is expected from the grid, as the plan's own
-        objective counts them (see MPCResult.electricity_kwh) - so the cheaper
-        of two plans here is the one the optimizer would choose - and the total.
-        The cost is the import at the price and the own sun at the export it
-        forgoes; not the whole objective, which also prices starts and
-        shortfalls and so is no amount of money. Only the tank's: the plan's
-        electricity is the whole heat pump's, the zone's included."""
-
-        runs = cls.dhw_runs(result.schedule)
-
-        if not runs:
-            return "no run within the horizon"
-
-        # A step serves the tank or the zone, never both, so the tank's share
-        # of a step's draw is all of it or none (real plan, 10 Oct 2026: 4.20
-        # kWh reported for a run of 1.22, the floor's 2.98 after it counted).
-        zone_w = result.space_electrical_w or (0.0,) * len(result.electrical_power_w)
-        tank_share = [
-            tank / (tank + zone) if tank + zone > 0.0 else 0.0
-            for tank, zone in zip(result.electrical_power_w, zone_w, strict=True)
-        ]
-        electricity_step_kwh = [
-            kwh * share
-            for kwh, share in zip(result.electricity_step_kwh, tank_share, strict=False)
-        ]
-        grid_step_kwh = [
-            kwh * share
-            for kwh, share in zip(result.grid_step_kwh, tank_share, strict=False)
-        ]
-        cost_step_eur = [
-            grid * import_ + (electricity - grid) * export
-            for electricity, grid, import_, export in zip(
-                electricity_step_kwh,
-                grid_step_kwh,
-                *optimizer.prices(data),
-                strict=False,
-            )
-        ]
-        step = timedelta(hours=optimizer.config.step_hours)
-        last = len(result.temperatures) - 1
-        day = [to_local_time(time).date() for time in times]
-        days = []
-
-        for date in dict.fromkeys(day[first] for first, _ in runs):
-            runs_text = ", ".join(
-                f"{to_local_time(times[first]):%H:%M}-"
-                f"{to_local_time(times[end] + step):%H:%M} "
-                f"to {result.temperatures[min(end + 1, last)]:.1f} degC"
-                for first, end in runs
-                if day[first] == date
-            )
-            electricity_kwh = sum(
-                kwh
-                for kwh, d in zip(electricity_step_kwh, day, strict=False)
-                if d == date
-            )
-            grid_kwh = sum(
-                kwh for kwh, d in zip(grid_step_kwh, day, strict=False) if d == date
-            )
-            cost_eur = sum(
-                eur for eur, d in zip(cost_step_eur, day, strict=False) if d == date
-            )
-            days.append(
-                f"{date:%a} {runs_text}: {electricity_kwh:.2f} kWh, of which sun "
-                f"{electricity_kwh - grid_kwh:.2f} and grid {grid_kwh:.2f} "
-                f"(expected), EUR {cost_eur:.3f}"
-            )
-
-        return " | ".join(days) + (
-            f" | total {sum(electricity_step_kwh):.2f} kWh, "
-            f"EUR {sum(cost_step_eur):.3f}"
-        )
-
-    # What a day's line adds up, per row (kWh, the cost EUR).
+    # What a day's line adds up, per row (kWh, the cost EUR): the heat each
+    # run's mode moves as <mode>_heat (see publish_day's COP).
     DAY_COLUMNS = (
         "import",
         "export",
@@ -1325,11 +1224,16 @@ class Optimization:
         "cooling",
         "standby",
         "house",
+        "dhw_heat",
+        "heating_heat",
+        "cooling_heat",
         "cost",
     )
     # What draws the electricity (see costed).
     CONSUMERS = ("dhw", "heating", "cooling", "standby", "house")
     HEAT_PUMP = ("dhw", "heating", "cooling", "standby")
+    # The modes the compressor runs in, each moving heat.
+    RUNS = ("dhw", "heating", "cooling")
 
     @classmethod
     def costed(cls, frame: pd.DataFrame, import_price, export_price) -> pd.DataFrame:
@@ -1471,7 +1375,11 @@ class Optimization:
                 "kWh",
                 "energy",
                 "kwh",
-                {f"{c}_kwh": total(c) for c in self.HEAT_PUMP},
+                {
+                    **{f"{c}_kwh": total(c) for c in self.HEAT_PUMP},
+                    # The heat those runs moved, beside their electricity.
+                    **{f"{m}_heat_kwh": total(f"{m}_heat") for m in self.RUNS},
+                },
             ),
             ("baseload_energy", "house", "kWh", "energy", "kwh", {}),
             (
@@ -1497,6 +1405,29 @@ class Optimization:
                     **parts,
                 },
             )
+
+        def cop(modes, frame: pd.DataFrame = day) -> float | None:
+            # The heat the runs moved over the electricity they drew, standby
+            # left out: that draw is no run's (the Ecodan books it to
+            # heating). Unrounded sums, so a short run's COP is not off by the
+            # rounding of its kWh.
+            modes = list(modes)
+            electricity = float(frame[modes].sum().sum())
+            heat = float(frame[[f"{m}_heat" for m in modes]].sum().sum())
+            return round(heat / electricity, 2) if electricity > 0.0 else None
+
+        whole = cop(self.RUNS)
+        self.home_assistant.set_state(
+            self.DAY_ENTITY.format("cop", name),
+            "unknown" if whole is None else f"{whole:.2f}",
+            {
+                "friendly_name": f"Home Optimizer COP {name}",
+                "state_class": "measurement",
+                "measured": cop(self.RUNS, measured),
+                "planned": cop(self.RUNS, planned),
+                **{f"{m}_cop": cop([m]) for m in self.RUNS},
+            },
+        )
 
     @staticmethod
     def planned_defrosts(
@@ -1699,6 +1630,21 @@ class Optimization:
                 interval="1m",
                 fill="previous",
             )
+            .timeseries(
+                "supply",
+                config.heat_pump.supply_temperature,
+                aggregation="time_mean",
+                interval="1m",
+            )
+            .timeseries(
+                "return",
+                config.heat_pump.return_temperature,
+                aggregation="time_mean",
+                interval="1m",
+            )
+            .timeseries(
+                "flow", config.heat_pump.flow, aggregation="time_mean", interval="1m"
+            )
             .build(),
             local_day_start(now).astimezone(timezone.utc),
             now,
@@ -1713,6 +1659,17 @@ class Optimization:
         power = frame["power"].astype(float)
         states = config.heat_pump.states
         mode = frame["state"]
+        # The heat the water carries away from the heat pump (kWh), at the
+        # flow as the tank's heat balance reads it (see
+        # BoilerThermalModel.flow_gain): the sensor reads ~13% low, which the
+        # Ecodan's own delivered-heat counters keep. Net of what a defrost
+        # takes back; taken from the water while cooling.
+        heat = (
+            water_w_per_k(
+                frame["flow"].astype(float) * saved_flow_gain(self.models_path)
+            )
+            * (frame["supply"].astype(float) - frame["return"].astype(float))
+        ).fillna(0.0) * kwh
         minutes = pd.DataFrame(
             {
                 "import": grid.clip(lower=0.0) * kwh,
@@ -1726,6 +1683,9 @@ class Optimization:
                 )
                 * kwh,
                 "house": (grid + frame["solar"].astype(float) - power) * kwh,
+                "dhw_heat": heat.where(mode == states.dhw, 0.0),
+                "heating_heat": heat.where(mode == states.heating, 0.0),
+                "cooling_heat": -heat.where(mode == states.cooling, 0.0),
                 "time": pd.to_datetime(frame["time"]).dt.floor("15min"),
             }
         )
@@ -1780,6 +1740,14 @@ class Optimization:
 
         import_price, export_price = optimizer.prices(data)
         zone = drawn * (1.0 - tank_share)
+        # The heat the plan moves (kWh): the tank's by either source, as its
+        # draw counts the booster's electricity; the zone's either way.
+        tank_heat = np.array(result.heat_w[: len(drawn)], dtype=float) * hours / 1000.0
+        zone_heat = (
+            np.abs(np.array(result.space_heat_w or (0.0,) * len(drawn), dtype=float))
+            * hours
+            / 1000.0
+        )
         frame = pd.DataFrame(
             {
                 "time": times[: len(drawn)],
@@ -1791,70 +1759,15 @@ class Optimization:
                 "cooling": zone if data.zone_cooling else 0.0,
                 "standby": 0.0,
                 "house": baseload_w * hours / 1000.0,
+                "dhw_heat": tank_heat,
+                "heating_heat": 0.0 if data.zone_cooling else zone_heat,
+                "cooling_heat": zone_heat if data.zone_cooling else 0.0,
             }
         )
 
         return Optimization.costed(
             frame, import_price[: len(drawn)], export_price[: len(drawn)]
         )
-
-    # How much earlier explain_dhw_plan has the first run finish (hours): the
-    # question a plan usually raises is why it does not run earlier, in more sun.
-    # Half an hour first: a run lasts about an hour, and the sunnier slot a plan
-    # passes over is often just before it; then on to where the morning starts.
-    EXPLAIN_EARLIER_HOURS = (0.5, 1, 2, 3)
-
-    @classmethod
-    def explain_dhw_plan(
-        cls,
-        optimizer: MPCOptimizer,
-        data: MPCInput,
-        result: MPCResult,
-        times: list[datetime],
-    ) -> None:
-        """Logs the plan beside the same plan with its first run finished
-        earlier, at the temperature the plan ends it at: solved again with that
-        temperature as a target, so each alternative is costed with its own
-        losses, COP and end temperature, not the plan's run moved in time. One
-        more solve per alternative, so only on request (OptimizeConfig.explain).
-        """
-
-        runs = cls.dhw_runs(result.schedule)
-
-        if not runs:
-            return
-
-        mpc_config = optimizer.config
-        finish = runs[0][1] + 1
-        end_c = result.temperatures[min(finish, len(result.temperatures) - 1)]
-        lines = [f"  {'plan:':<16}{cls.dhw_summary(result, times, optimizer, data)}"]
-
-        run_steps = runs[0][1] - runs[0][0] + 1
-        # The target the plan's end answers: a run planned to a target ends the
-        # heat pump's overshoot above it (see MPCOptimizer), so forcing end_c
-        # itself had each alternative end that overshoot higher again (real
-        # data: 49.5 against the plan's 47.7 degC) and look dearer than it is.
-        forced_c = end_c - (optimizer.thermal_model.setpoint_overshoot_k or 0.0)
-
-        for hours in cls.EXPLAIN_EARLIER_HOURS:
-            k = finish - round(hours / mpc_config.step_hours)
-
-            # The run would have to start before now: no plan can reach it, and
-            # the solver would only return the nearest one it can - an earlier
-            # line again.
-            if k - run_steps < 0:
-                continue
-
-            targets = list(data.target_temperature_top)
-            targets[k] = max(targets[k], forced_c)
-            forced = dataclasses.replace(data, target_temperature_top=tuple(targets))
-            summary = cls.dhw_summary(optimizer.solve(forced), times, optimizer, forced)
-            lines.append(f"  {f'{hours:g} h earlier:':<16}{summary}")
-
-        if len(lines) == 1:
-            lines.append("  no earlier finish left: the run would start before now")
-
-        logger.info("DHW plan alternatives:\n%s", "\n".join(lines))
 
     def _with_legionella(
         self,
@@ -1946,9 +1859,7 @@ class Optimization:
         it has to be.
         """
 
-        heat_capacity_j_per_k = (
-            thermal_model.volume_l * RHO_WATER_KG_PER_L * CP_WATER_J_PER_KG_K
-        )
+        heat_capacity_j_per_k = water_j_per_k(thermal_model.volume_l)
         start_c = thermal_model.mixed_temperature(
             data.current_temp_top,
             data.current_temp_bottom,
@@ -2056,8 +1967,8 @@ class Optimization:
                 now - timedelta(days=identifier.HABIT_HISTORY_DAYS),
                 now,
             )
-            frame = identifier.room_heat_habit(weeks, now)
             prepared = identifier.prepare(weeks)
+            frame = identifier.room_heat_habit(prepared, now)
             loop_open, loop_flow_lpm = identifier.loop_flows(prepared, now)
             habit = ZoneHabit(
                 day=today,
@@ -2239,7 +2150,7 @@ class Optimization:
         floor_open = ((loops[0], loops[1]),) * len(times) if loops else ()
         loop_flows = ((loops[0] + loops[1], loops[2]),) if loops else ()
         rest_minimum_c = config.building.rest_temperature
-        rest_rooms: tuple[tuple[float, float], ...] = ()
+        rest_rooms: tuple[tuple[float, float, float], ...] = ()
 
         # Set to the rest's minimum while a heating run is served (see
         # publish_zone), each room's own thermostat opens its loops while the
@@ -2279,7 +2190,7 @@ class Optimization:
                     else 0.0
                 )
                 rest_rooms += (
-                    (room.area_m2 / total_m2, rest_minimum_c - room_c - since_k),
+                    (room.area_m2 / total_m2, rest_minimum_c - room_c - since_k, ratio),
                 )
 
             # At the flow the runs had through as much open loop area, between
@@ -2513,16 +2424,24 @@ class Optimization:
         minimum_c: float | None,
         previous_c: float | None,
         cooling: bool,
+        overshoot: tuple[float, float] = ecodan.NO_OVERSHOOT,
     ) -> float:
         """The supply setpoint for a run under way (deg C), to the heat pump's
         half degree: heat_w the planned heat into the floor, negative while
         cooling.
 
-        From the water the floor sends back, return + Q / (m_dot c_p): the
-        supply that brings the planned heat into it, set on what the floor
-        does rather than on the plan's estimate of a mass no sensor measures
-        (0.5-1 K off, enough to put the heat pump under its least heat or a
-        cooling supply under the dew point). The plan's own supply without a
+        From the water the floor sends back, return + the rise to ask for the
+        planned heat: Q / (m_dot c_p) less the supply's overshoot over the
+        setpoint at that rise (overshoot, see domain.ecodan.asked_rise_k) - the
+        controller holds the supply above a small rise asked, so asked the
+        full rise a run moved that much more heat than planned (real data, 61
+        runs 25 Sep-4 Dec 2026, the overshoot fitted on the days before each:
+        the heat of the full rise 13.8% under the measured, 21% at 2-2.5 K
+        asked, and with the overshoot 0.2%; per run 15.6% off against 6.1%).
+        Set on what
+        the floor does rather than on the plan's estimate of a mass no sensor
+        measures (0.5-1 K off, enough to put the heat pump under its least
+        heat or a cooling supply under the dew point). The plan's own supply without a
         return to go on - a run's first quarter hour, while the loop still
         holds the still water it stood with. Never above an earlier setpoint of
         the same cooling run, nor below one of the same heating run: set past
@@ -2535,8 +2454,7 @@ class Optimization:
         setpoint_c = planned_c
 
         if return_c is not None and flow_lpm:
-            water_w_per_k = flow_lpm / 60.0 * RHO_WATER_KG_PER_L * CP_WATER_J_PER_KG_K
-            setpoint_c = return_c + heat_w / water_w_per_k
+            setpoint_c = return_c + ecodan.asked_rise_k(heat_w, flow_lpm, overshoot)
 
         if previous_c is not None:
             setpoint_c = (min if cooling else max)(setpoint_c, previous_c)
@@ -2759,7 +2677,7 @@ class Optimization:
         if settled and min_supply_c and measured.return_temperature:
             least_heat_w = max(
                 least_heat_w,
-                ecodan.water_w_per_k(flow_lpm)
+                water_w_per_k(flow_lpm)
                 * (min_supply_c - measured.return_temperature[-1].value),
             )
 
@@ -2810,10 +2728,9 @@ class Optimization:
         if surplus is None or not cop:
             sun_w, why = 0.0, "no surplus reading"
         else:
-            # At most the heat the floor's runs have moved, as the plan's
-            # (see MPCOptimizer): the range the COP is known in. Asked for
-            # more, the controller's curve gives up to ~8 kW at a supply
-            # whose lower COP draws past the surplus.
+            # At most the compressor's own output, as the plan's (see
+            # MPCOptimizer): asked for more, the controller's curve gives up to
+            # ~8 kW at a supply whose lower COP draws past the surplus.
             best_w, worst_w = surplus
             note = f"surplus best {best_w:.0f} W, worst {worst_w:.0f} W"
 
@@ -2838,15 +2755,10 @@ class Optimization:
         # asks for no less than the least.
         bias = max(bias_k(sun_w), least_k)
 
-        # At the least bias the controller gives the base rise, or the
-        # compressor's lowest speed or its supply floor where that is more
-        # (see ecodan.setpoint_bias_k).
+        # At the least bias the heat pump gives its least (see
+        # ecodan.least_heat_w).
         if bias == least_k:
-            given_w = max(
-                ecodan.rise_heat_w(ecodan.MIN_RISE_K, flow_lpm, overshoot),
-                least_heat_w,
-            )
-            asked = f"minimum (~{kw(given_w)})"
+            asked = f"minimum (~{kw(least_heat_w)})"
         else:
             asked = f"sun {kw(sun_w)}"
 
@@ -3011,7 +2923,9 @@ class Optimization:
                             if result.space_least_heat_w
                             else 0.0,
                             floor_circuit.min_supply_c,
-                            floor_circuit.max_heat_w or math.inf,
+                            result.space_most_heat_w[k]
+                            if result.space_most_heat_w
+                            else math.inf,
                         )
                         if floor_circuit is not None
                         else (0.0, 0.0, math.inf)
@@ -3052,6 +2966,11 @@ class Optimization:
                         else None
                     ),
                     cooling=data.zone_cooling,
+                    overshoot=(
+                        space_cop.supply_overshoot
+                        if space_cop is not None
+                        else ecodan.NO_OVERSHOOT
+                    ),
                 )
                 setpoint = str(published)
 
@@ -3250,7 +3169,7 @@ class Optimization:
         temperature assumed, and the tank's own water leaves at a temperature
         that falls as it empties."""
 
-        heat_capacity_j_per_k = RHO_WATER_KG_PER_L * volume_l * CP_WATER_J_PER_KG_K
+        heat_capacity_j_per_k = water_j_per_k(volume_l)
         above_mains_k = max(tank_c - mains_c, 0.0)
         soc = (
             round(min(100.0 * above_mains_k / (setpoint_c - mains_c), 100.0), 1)

@@ -1,5 +1,6 @@
 import logging
 from abc import abstractmethod
+from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Generic, TypeVar
 
@@ -67,10 +68,16 @@ class SystemIdentifier(Generic[SystemModel]):
             return
 
         # A model saved by an older version names a class since renamed or
-        # moved: as good as none until recalibrated, rather than failing every
-        # job that loads it.
+        # moved, or lacks a field since added without a default: as good as
+        # none until recalibrated, rather than failing every job that loads it.
         try:
-            self.model = load(target_file)
+            model = load(target_file)
+
+            if is_dataclass(model):
+                for field in fields(model):
+                    getattr(model, field.name)
+
+            self.model = model
         except (AttributeError, ModuleNotFoundError) as error:
             logger.warning(
                 "Model %s is from an older version (%s) - recalibrate it",

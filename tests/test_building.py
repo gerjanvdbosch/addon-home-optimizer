@@ -1194,7 +1194,9 @@ def test_forecast_takes_the_rooms_unexplained_heat_by_time_of_day():
         df = _simulate(np.random.default_rng(7), rest_loss_w=night * loss)
         zones.append(
             identifier.trajectory(
-                df, now, room_heat_w=identifier.room_heat_habit(df, now)
+                df,
+                now,
+                room_heat_w=identifier.room_heat_habit(identifier.prepare(df), now),
             )
         )
     ahead = zones[0].index > now
@@ -1234,7 +1236,6 @@ def test_the_rooms_habit_leaves_out_what_a_run_leaves_behind(monkeypatch):
             ),
         }
     )
-    monkeypatch.setattr(identifier, "prepare", lambda df: prepared)
     monkeypatch.setattr(identifier, "_filtered", lambda *a: None)
     monkeypatch.setattr(identifier, "_inputs", lambda *a: None)
     monkeypatch.setattr(identifier, "_schedule", lambda *a: None)

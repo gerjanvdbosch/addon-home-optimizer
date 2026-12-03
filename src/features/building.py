@@ -2136,11 +2136,24 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
 
         while True:
             self.horizon_seen = (False, False)
-            x, _ = self._fit(train_df, plan)
+            x, _, _ = self._fit(train_df, plan)
             angles = self._horizon_scan(x, train_df, plan, f_scale)
             self.horizon_seen = (angles[0] > 0.0, angles[1] > 0.0)
             x[[23, 24]] = angles
-            x, std_errors = self._fit(train_df, plan, (x, f_scale))
+            # From that fit and from the initial values, the horizons as
+            # scanned, the lower cost kept: with the horizons open the first
+            # fit can settle in a corner the robust fit does not leave - the
+            # air's capacity and the windows' closing hour at their bounds, and
+            # the screed then capped by the light mass that left (real data to
+            # 6 Dec 2026: robust cost 1.710 from it against 1.695 from the
+            # initial values, c_mass 12 against 25 MJ/K). Two fixed starts, so
+            # the same data still gives the same model.
+            initial = self._bounds()[1].copy()
+            initial[[23, 24]] = angles
+            x, std_errors, _ = min(
+                (self._fit(train_df, plan, (start, f_scale)) for start in (x, initial)),
+                key=lambda fit: fit[2],
+            )
             self.model = self._model_from_parameters(x)
 
             if self.screed[0]:
@@ -2186,11 +2199,11 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         train_df: pd.DataFrame,
         plan,
         robust: tuple[np.ndarray, float] | None = None,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """(parameters, their standard errors) fitted within the current bounds
-        (see _bounds): by least squares from the initial values, or with
-        soft_l1 at f_scale from the (parameters, f_scale) given - a previous
-        fit's, starting over took the add-on minutes."""
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        """(parameters, their standard errors, the fit's cost) fitted within
+        the current bounds (see _bounds): by least squares from the initial
+        values, or with soft_l1 at f_scale from the (parameters, f_scale)
+        given - a previous fit's, starting over took the add-on minutes."""
 
         lower, initial, upper = self._bounds()
         loss, f_scale = "linear", 1.0
@@ -2239,7 +2252,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         std_errors = np.zeros_like(x)
         std_errors[free] = self._parameter_std_errors(result)
 
-        return x, std_errors
+        return x, std_errors, float(result.cost)
 
     @staticmethod
     def _skill(
@@ -2654,7 +2667,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             np.asarray(wind, dtype=float),
         )
 
-    def room_heat_habit(self, df: pd.DataFrame, now: datetime) -> pd.DataFrame:
+    def room_heat_habit(self, prepared: pd.DataFrame, now: datetime) -> pd.DataFrame:
         """What each room gained or lost beyond the model - windows opened, a
         shower's warmth - per local quarter hour of the day (W; index the
         minute of the day, a column a room): the median over the frame's
@@ -2666,13 +2679,13 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         in a run what it gives back after it, so by day, where only the gaps
         between runs were read, the living room's habit was 200-400 W of it
         (real data, 45 days to 30 Nov 2026, forecasts over 6 h from every
-        hour: 10 days' bias +0.10 -> +0.04 K, mean error 0.133 -> 0.115 K)."""
+        hour: 10 days' bias +0.10 -> +0.04 K, mean error 0.133 -> 0.115 K). From
+        a prepare()d frame."""
 
         # Imported here: floor imports this module.
         from features.floor import FloorCircuitIdentifier
 
         model = self.get_model()
-        prepared = self.prepare(df)
         prepared = prepared[prepared["time"] <= now].reset_index(drop=True)
 
         if prepared.empty:

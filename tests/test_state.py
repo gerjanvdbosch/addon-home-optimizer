@@ -339,10 +339,7 @@ def test_a_run_under_way_leaves_the_tank_to_the_plan(tmp_path):
 
     model = BoilerThermalModel(
         volume_l=200.0,
-        ua_top_w_per_k=1.0,
-        ua_bottom_w_per_k=1.0,
-        ua_mix_idle_w_per_k=0.1,
-        ua_mix_active_w_per_k=500.0,
+        ua_w_per_k=2.0,
         q_in_nominal_w=6000.0,
         cold_layer_fraction=0.48,
         cold_layer_above_ambient_k=0.69,

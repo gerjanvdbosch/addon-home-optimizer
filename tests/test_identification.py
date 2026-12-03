@@ -9,6 +9,8 @@ from joblib import dump
 
 from app.identification import Identification
 from domain.jobs import CalibrateConfig, ValidateConfig
+from domain.models import BoilerThermalModel
+from features.boiler import BoilerThermalIdentifier
 from features.dew_point import DewPointIdentifier
 
 
@@ -196,4 +198,24 @@ def test_a_model_saved_by_an_older_version_loads_as_none(tmp_path, caplog):
         identifier.load(tmp_path)
 
     assert identifier.model is None
+    assert "recalibrate" in caplog.text
+
+
+def test_a_model_saved_before_a_field_was_added_loads_as_none(tmp_path, caplog):
+    """Unpickled, it lacks the field until something reads it, deep in a
+    plan: the model is as good as uncalibrated instead."""
+
+    boiler = BoilerThermalIdentifier()
+    boiler.model = BoilerThermalModel(
+        volume_l=200.0, ua_w_per_k=2.2, q_in_nominal_w=5.0e3
+    )
+    del boiler.model.ua_w_per_k
+    boiler.save(tmp_path)
+
+    loaded = BoilerThermalIdentifier()
+
+    with caplog.at_level(logging.WARNING):
+        loaded.load(tmp_path)
+
+    assert loaded.model is None
     assert "recalibrate" in caplog.text

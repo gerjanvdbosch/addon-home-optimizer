@@ -9,7 +9,7 @@ from scipy.optimize import least_squares
 
 from domain.config import Config, HeatPumpStates
 from domain.dataset import DatasetDefinition
-from domain.dynamics import discrete_steps, discretize_zoh
+from domain.dynamics import discretize_zoh
 from domain.models import (
     TANK_SENSOR_RESOLUTION_K,
     BoilerThermalModel,
@@ -17,17 +17,15 @@ from domain.models import (
 )
 from domain.mpc import MPCConfig
 from domain.physics import (
-    CP_WATER_J_PER_KG_K,
-    RHO_WATER_KG_PER_L,
     lumped_tank_state_space,
     mains_water_temperature_c,
     tank_sensor_temperatures,
-    tank_state_space,
     tank_stratification_k,
+    water_j_per_k,
+    water_w_per_k,
 )
 from features.dataset import DatasetBuilder
 from features.identifier import SystemIdentifier
-from features.metrics import mean_absolute_error, r2_score, root_mean_squared_error
 
 logger = logging.getLogger(__name__)
 
@@ -99,122 +97,6 @@ def elapsed_seconds(df: pd.DataFrame) -> np.ndarray:
     return (df["time"] - df["time"].iloc[0]).dt.total_seconds().to_numpy()
 
 
-def _model_from_parameters(
-    parameters: np.ndarray,
-    volume_l: float,
-) -> BoilerThermalModel:
-    ua_top, ua_bottom, ua_mix_idle, ua_mix_active, q_in_nominal = parameters
-
-    return BoilerThermalModel(
-        volume_l=volume_l,
-        ua_top_w_per_k=float(ua_top),
-        ua_bottom_w_per_k=float(ua_bottom),
-        ua_mix_idle_w_per_k=float(ua_mix_idle),
-        ua_mix_active_w_per_k=float(ua_mix_active),
-        q_in_nominal_w=float(q_in_nominal),
-    )
-
-
-def _steps(
-    model: BoilerThermalModel,
-    T_ambient: np.ndarray,
-    boiler_on: np.ndarray,
-    dt_seconds: np.ndarray,
-    q_in_override: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """(A_d, B_d u) of the step into each sample after the first, stacked.
-
-    Zero-order hold: the boiler_on/T_ambient value at the START of each interval
-    governs that interval, matching the standard ZOH convention used for the
-    discretization itself. While heating, a calorimetric override (real
-    flow*deltaT power, NaN where unavailable/invalid - see
-    BoilerThermalIdentifier.prepare) takes precedence over the fitted
-    q_in_nominal_w wherever it exists, since it reflects genuine time-varying
-    delivered power instead of one average value.
-    """
-
-    on = np.asarray(boiler_on[:-1], dtype=bool)
-    idle, active = (
-        discrete_steps(
-            *tank_state_space(
-                model.volume_l, model.ua_top_w_per_k, model.ua_bottom_w_per_k, ua_mix
-            ),
-            dt_seconds,
-        )
-        for ua_mix in (model.ua_mix_idle_w_per_k, model.ua_mix_active_w_per_k)
-    )
-    a_d = np.where(on[:, None, None], active[0], idle[0])
-    b_d = np.where(on[:, None, None], active[1], idle[1])
-
-    q_in = np.where(on, model.q_in_nominal_w, 0.0)
-
-    if q_in_override is not None:
-        override = np.asarray(q_in_override[:-1], dtype=float)
-        q_in = np.where(on & ~np.isnan(override), override, q_in)
-
-    u = np.column_stack([np.asarray(T_ambient[:-1], dtype=float), q_in])
-
-    return a_d, np.einsum("kij,kj->ki", b_d, u)
-
-
-def _simulate(
-    a_steps: np.ndarray, drives: np.ndarray, initial: np.ndarray
-) -> np.ndarray:
-    """x[i] = A_d x[i-1] + B_d u from `initial` - or many windows at once,
-    each along a leading axis."""
-
-    n = a_steps.shape[-3] + 1
-    simulated = np.empty((*initial.shape[:-1], n, 2))
-    simulated[..., 0, :] = initial
-
-    for i in range(1, n):
-        simulated[..., i, :] = (
-            a_steps[..., i - 1, :, :] @ simulated[..., i - 1, :, None]
-        )[..., 0] + drives[..., i - 1, :]
-
-    return simulated
-
-
-def _predict_next_states(
-    model: BoilerThermalModel,
-    T_top: np.ndarray,
-    T_bottom: np.ndarray,
-    T_ambient: np.ndarray,
-    boiler_on: np.ndarray,
-    dt_seconds: np.ndarray,
-    q_in_override: np.ndarray | None = None,
-) -> np.ndarray:
-    """One-step-ahead prediction: state[i-1] + input[i-1] held over dt_seconds[i]."""
-
-    a_d, drives = _steps(model, T_ambient, boiler_on, dt_seconds, q_in_override)
-    states = np.column_stack([T_top[:-1], T_bottom[:-1]])
-
-    return np.einsum("kij,kj->ki", a_d, states) + drives
-
-
-def _rollout(
-    model: BoilerThermalModel,
-    T_top_0: float,
-    T_bottom_0: float,
-    T_ambient: np.ndarray,
-    boiler_on: np.ndarray,
-    dt_seconds: np.ndarray,
-    q_in_override: np.ndarray | None = None,
-) -> np.ndarray:
-    """Forward-simulate a window from a single initial measured state.
-
-    Only the initial state plus the measured boiler_on/T_ambient trajectory are used -
-    no mid-window real measurements - so this tests genuine forward-simulation
-    accuracy over the window, not one-step curve-fitting. The window must be short
-    enough that unmeasured disturbances (chiefly tap draws) are unlikely to have
-    occurred - see BoilerThermalIdentifier.validate.
-    """
-
-    a_d, drives = _steps(model, T_ambient, boiler_on, dt_seconds, q_in_override)
-
-    return _simulate(a_d, drives, np.array([T_top_0, T_bottom_0], dtype=float))
-
-
 class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
     # A flow reading must be strictly positive to mean anything physically (a real
     # minimum, not a fitted threshold).
@@ -222,28 +104,14 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
 
     TRAIN_RATIO = 0.80
 
-    # Once a mixing conductance is large enough that the top/bottom gap decays to
-    # this fraction of its initial value within a single sampling interval, further
-    # increasing it is completely unobservable at this data's time resolution: the
-    # discretized prediction stops changing, so the optimizer has nothing left to
-    # constrain it and can run away to an arbitrarily large, meaningless value on a
-    # locally flat objective (observed on real data: an unbounded fit drove
-    # UA_mix_active past 2.9 million W/K with a std error larger than itself). This
-    # is a numerical/identifiability ceiling tied to the sampling rate, not an
-    # assumed physical maximum - see calibrate(), where it is combined with the
-    # actual C_node/dt to bound UA_mix_idle and UA_mix_active.
-    NEGLIGIBLE_MIXING_RESIDUAL_FRACTION = 1e-6
-
-    # Excludes one-step transitions spanning a data gap much larger than the nominal
-    # sampling interval - such a transition mostly tests steady-state convergence, not
-    # the dynamics, and would otherwise dominate the fit disproportionately.
+    # A row after a data gap this many sampling intervals long is left out: the
+    # step across it says nothing of the heat that went in or out meanwhile.
     MAX_DT_SECONDS_MULTIPLE = 6.0
 
     # Observed directly in this installation's own data: T_top/T_bottom kept rising
     # for ~15 minutes after `state` flipped to "Uit" (residual heat in the plate
-    # exchanger and its loops after the compressor stops). Idle-labeled samples
-    # within this window after a heating stop are excluded from calibration -
-    # see calibrate().
+    # exchanger and its loops after the compressor stops): a run's tank counts
+    # as settled this long after it (see _run_balance_spans).
     POST_HEATING_TAIL_SECONDS = 15.0 * 60.0
     # The data is read per minute: the tank sensors report every 0.5 K change,
     # every one to three minutes while a run heats them, and a run's start and
@@ -251,29 +119,6 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
     # still-heating tail as idle. Calibrated on 30 days and scored on the next
     # 30 (real data, October 2026), the run-end error fell from 1.08 to 0.81 K.
     SAMPLE_INTERVAL = "1m"
-
-    # A slow passive decay's true one-step (single sampling interval) signal can be
-    # far smaller than sensor noise/resolution: confirmed directly on real data,
-    # where a model fit from one-step residuals alone predicted ~5x too little
-    # cooling over several days compared to a directly observed decay during a
-    # confirmed-nobody-home window. UA_top/UA_bottom/UA_mix_idle are therefore
-    # additionally identified from same-anchor rollout residuals over clean idle
-    # windows this long (see calibrate()'s decay_residuals) - long enough for the
-    # true decay to clear the noise floor, short enough to keep the chance of an
-    # undetected tap draw occurring within the window low. Reuses the same
-    # physical trade-off, and the same default value, as validate()'s own
-    # receding-horizon evaluation.
-    PASSIVE_DECAY_HORIZON_HOURS = 2.0
-
-    # Standard MAD-to-std conversion constant for a normal distribution, used to turn
-    # the empirical residual spread into a robust-loss scale (not a physical constant).
-    MAD_TO_STD = 1.4826
-    MIN_F_SCALE = 1e-6
-
-    # Reporting-only sensitivity for flagging candidate excess-heat-loss timesteps in
-    # calibrate()'s training diagnostics; does not change the fit itself (the robust
-    # loss already handles that) and is not a claim of validated tap-water usage.
-    EXCESS_LOSS_FLAG_SCALE_MULTIPLE = 3.0
 
     # A run must reach this far past a start before its calorimetric heat counts
     # as the compressor's steady output: on real data the ramp is over within
@@ -296,29 +141,6 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
     # them it planned none at all.
     MIN_RAMP_RUNS = 2
 
-    # Below this many directly-measured heating timesteps, a calorimetric sample
-    # mean is not yet reliable enough to anchor q_in_nominal_w's bounds (see
-    # calibrate()).
-    MIN_CALORIMETRIC_Q_IN_SAMPLES = 20
-
-    # Width of the confidence interval (in standard errors of the calorimetric
-    # sample mean) used to bound q_in_nominal_w around a direct measurement -
-    # the standard 3-sigma convention (~99.7% for a Gaussian), not a fitted or
-    # asserted value.
-    CALORIMETRIC_Q_IN_CONFIDENCE_SIGMAS = 3.0
-
-    # least_squares starting points, each derived from the observed order of magnitude
-    # in the available sample data (not asserted as true values - refined by the fit):
-    # UA_top/UA_bottom ~ a modestly insulated 200L cylinder's standby loss; UA_mix_idle
-    # small (weak passive coupling); UA_mix_active from the ~15-20 min observed
-    # equalization time constant during a heating start; Q_in_nominal from the ~4.5 kW
-    # average implied by the observed temperature rise and elapsed time during heating.
-    INITIAL_UA_TOP_W_PER_K = 1.5
-    INITIAL_UA_BOTTOM_W_PER_K = 1.5
-    INITIAL_UA_MIX_IDLE_W_PER_K = 0.5
-    INITIAL_UA_MIX_ACTIVE_W_PER_K = 700.0
-    INITIAL_Q_IN_NOMINAL_W = 4500.0
-
     def __init__(self, models_path: Path | None = None) -> None:
         super().__init__()
         # Where the DHW COP model is found, whose heat line and start-up the
@@ -327,17 +149,9 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         # Matches BoilerConfig's own default; overwritten by dataset() with the
         # configured volume once available.
         self.volume_l: float = 200.0
-        self.parameter_std_errors: dict[str, float] | None = None
         # The configured state labels (see HeatPumpStates); overwritten by
         # dataset() like the volume above.
         self.states = HeatPumpStates()
-        # Set by calibrate() whenever a calorimetric mean anchors
-        # q_in_nominal_w's bounds (see MIN_CALORIMETRIC_Q_IN_SAMPLES); checked
-        # by validate() to report whether the fit is pinned at that boundary.
-        # None (the __init__ default) if this attribute doesn't survive between
-        # a calibrate() and a later validate() call (e.g. a process restart) -
-        # validate() then simply skips this check, same as parameter_std_errors.
-        self.q_in_calorimetric_bounds: tuple[float, float] | None = None
 
     @property
     def name(self) -> str:
@@ -434,11 +248,10 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         df["booster_on"] = booster_active(df, self.states.dhw)
 
         # Calorimetric heat input: Q = (rho*cp/60) * flow_lpm * max(T_supply -
-        # T_return, 0) replaces the fitted constant Q_in_nominal_w wherever
-        # real, valid flow data exists during SWW - real time-varying
-        # delivered power instead of one average value. Confirmed for this
-        # installation: no simultaneous space heating + SWW, so a positive
-        # flow during SWW is unambiguously the tank's plate exchanger. Strictly gated
+        # T_return, 0) wherever real, valid flow data exists during SWW.
+        # Confirmed for this installation: no simultaneous space heating +
+        # SWW, so a positive flow during SWW is unambiguously the tank's plate
+        # exchanger. Strictly gated
         # on boiler_on (never on flow being merely nonzero): this
         # installation's flow sensor does not report while idle, so
         # InfluxDB's fill leaves stale readings behind after shutoff
@@ -452,9 +265,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         # the compressor having just started with the refrigerant not yet
         # hot enough to exceed the tank's own return temperature. That is a
         # real, valid measurement of "no net heat yet", not a sensor
-        # problem - falling back to Q_in_nominal_w there would incorrectly
-        # apply the *rest* of the cycle's steady, well-measured average to
-        # this brief, physically distinct startup instant.
+        # problem.
         #
         # Except in a defrost: the reversed cycle takes its heat from the
         # water, which the plate exchanger takes from the tank, so the heat is
@@ -462,10 +273,8 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         # return at 14 L/min mid-run; clipped, the run's heat balance came out
         # 0.6 K warm).
         #
-        # Falls back to the fitted Q_in_nominal_w (see calibrate()) only
-        # wherever flow itself is absent/non-positive, or these columns are
-        # not configured at all - NaN here means "no override", not "no
-        # heat".
+        # NaN wherever flow itself is absent/non-positive, or these columns
+        # are not configured at all: not measured, not "no heat".
         calorimetric_columns = ["T_supply", "T_return", "flow_lpm"]
 
         if all(column in df.columns for column in calorimetric_columns):
@@ -479,15 +288,11 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
 
             # The interval a run stops in counts too (see _stop_interval): its
             # heat is real. Only the heat balance of a run uses it (see
-            # _identify_cold_layer); the ODE heats only while boiler_on.
+            # _identify_cold_layer).
             stop = self._stop_interval(df)
             valid = (df["boiler_on"] | stop) & (flow_lpm > self.MIN_FLOW_LPM)
 
-            q_calorimetric_w = (
-                ((RHO_WATER_KG_PER_L / 60.0) * CP_WATER_J_PER_KG_K)
-                * flow_lpm
-                * delta_t_water
-            )
+            q_calorimetric_w = water_w_per_k(flow_lpm) * delta_t_water
             # A run's first minute reads the loop's standing water (~18 l at
             # ~18 l/min) coming back, not the tank: after space heating that is
             # floor water. A run handed over to space heating stops in a minute
@@ -516,49 +321,6 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
 
         return df
 
-    def _clean_idle_decay_windows(
-        self,
-        boiler_on: np.ndarray,
-        in_post_heating_tail: np.ndarray,
-        median_dt: float,
-    ) -> list[tuple[int, int]]:
-        """Maximal, non-overlapping windows of PASSIVE_DECAY_HORIZON_HOURS spent
-        entirely idle - no heating and clear of the post-heating tail throughout,
-        not just at the start - used by calibrate() to identify the passive-loss
-        parameters from a horizon long enough for the true decay signal to clear
-        sensor noise. Returns (start, end) row-index pairs into the training
-        arrays (end - start equals the target window length in samples); a
-        trailing remainder shorter than the target is dropped, since it would
-        not clear the same noise floor.
-        """
-
-        samples_per_window = max(
-            round(self.PASSIVE_DECAY_HORIZON_HOURS * 3600.0 / median_dt), 2
-        )
-
-        clean_idle = (~boiler_on) & (~in_post_heating_tail)
-
-        windows: list[tuple[int, int]] = []
-        run_start: int | None = None
-
-        def close_run(run_end: int) -> None:
-            start = run_start
-            while start is not None and start + samples_per_window <= run_end:
-                windows.append((start, start + samples_per_window))
-                start += samples_per_window
-
-        for i, is_clean in enumerate(clean_idle):
-            if is_clean and run_start is None:
-                run_start = i
-            elif not is_clean and run_start is not None:
-                close_run(i - 1)
-                run_start = None
-
-        if run_start is not None:
-            close_run(len(clean_idle) - 1)
-
-        return windows
-
     def calibrate(self, df: pd.DataFrame) -> BoilerThermalModel:
         """Twice when the flow sensor's gain shows (see _identify_flow_gain):
         on its own reading first, which the gain is read from - with that
@@ -579,481 +341,51 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
 
         return self.model
 
+    def _within_gaps(self, df: pd.DataFrame) -> pd.DataFrame:
+        """The rows no longer than MAX_DT_SECONDS_MULTIPLE sampling intervals
+        after the one before."""
+
+        return df[
+            df["dt_seconds"] <= self.MAX_DT_SECONDS_MULTIPLE * df["dt_seconds"].median()
+        ].reset_index(drop=True)
+
     def _calibrate(self, df: pd.DataFrame, flow_gain: float) -> pd.DataFrame:
         """Fits self.model to the readings with the flow times flow_gain, and
-        returns them as fitted."""
+        returns them as fitted.
 
-        df = self.prepare(df, flow_gain)
+        The tank as the plan has it: one node at its mixed temperature (see
+        physics.lumped_tank_state_space), its standing loss read from the rest
+        after its runs, the layer its sensors do not show from the runs' heat
+        balance, the heat going in measured. A node per sensor, fitted on
+        them before, coupled its halves by 0 W/K at rest and heating alike,
+        had its loss replaced by this standing loss, and read the same draws
+        (real data, 120 days to Dec 2026: their quarter hours within 2 W, the
+        plan's tank on runs not fitted on the same)."""
 
-        if len(df) < 10:
-            raise ValueError("Not enough data points for calibration.")
+        df = self._within_gaps(self.prepare(df, flow_gain))
+        # The later share is validate()'s.
+        train_df = df.iloc[: int(len(df) * self.TRAIN_RATIO)].reset_index(drop=True)
+        heating = df["boiler_on"] & df["q_in_override_w"].notna()
 
-        median_dt = df["dt_seconds"].median()
+        if not heating.any():
+            raise ValueError("No tank run with a measured heat input to calibrate on.")
 
-        df = df[df["dt_seconds"] <= self.MAX_DT_SECONDS_MULTIPLE * median_dt].copy()
-
-        df = df.reset_index(drop=True)
-
-        split_index = int(len(df) * self.TRAIN_RATIO)
-
-        if split_index <= 1 or split_index >= len(df):
-            raise ValueError("Invalid train/test split.")
-
-        train_df = df.iloc[:split_index].reset_index(drop=True)
-
-        logger.info(
-            "Boiler thermal calibration: %d training points, %d validation points",
-            len(train_df),
-            len(df) - len(train_df),
-        )
-
-        T_top = train_df["T_top"].to_numpy(dtype=float)
-        T_bottom = train_df["T_bottom"].to_numpy(dtype=float)
-        T_ambient = train_df["T_ambient"].to_numpy(dtype=float)
-        boiler_on = train_df["boiler_on"].to_numpy(dtype=bool)
-        dt_seconds = train_df["dt_seconds"].to_numpy(dtype=float)
-        q_in_override = train_df["q_in_override_w"].to_numpy(dtype=float)
-
-        # q_in_nominal_w is only ever USED (see _steps) on heating
-        # timesteps lacking a valid calorimetric override - wherever the
-        # installation's own T_supply/T_return/flow sensors are configured and
-        # valid, they determine Q_in directly and q_in_nominal_w's fitted value
-        # has no effect on the fit at all. Logged so a surprising fitted value
-        # (e.g. far from the ~4.5 kW heat-pump-condenser order of magnitude the
-        # initial guess uses) can be judged against how much evidence it
-        # actually had, rather than assumed to reflect the real installation.
-        heating_count = int(np.sum(boiler_on))
-        override_valid = boiler_on & ~np.isnan(q_in_override)
-        override_valid_count = int(np.sum(override_valid))
-
-        # A calorimetric mean, wherever reliable, is a direct measurement of the
-        # real average delivered power - a better anchor for q_in_nominal_w than
-        # letting least_squares fit it freely, since that fit is only ever
-        # informed by the (typically very few) heating timesteps lacking a
-        # valid override (see _steps and prepare()'s Q=0 handling for
-        # T_supply<=T_return): a small, arbitrary, sensor-limited remainder
-        # (real flow reading missing entirely), not representative evidence
-        # for the installation's real heating power. Below
-        # MIN_CALORIMETRIC_Q_IN_SAMPLES, the sample mean itself is not yet
-        # reliable enough to anchor anything, so the fit stays fully free.
-        calorimetric_q_in_bounds: tuple[float, float] | None = None
-
-        if override_valid_count >= self.MIN_CALORIMETRIC_Q_IN_SAMPLES:
-            calorimetric_values = q_in_override[override_valid]
-            calorimetric_mean = float(np.mean(calorimetric_values))
-            calorimetric_sem = float(
-                np.std(calorimetric_values, ddof=1) / np.sqrt(override_valid_count)
-            )
-            # A near-zero calorimetric spread (e.g. a very stable flow/deltaT
-            # reading) would otherwise collapse the margin to ~0, and
-            # least_squares requires a strictly positive bound width.
-            margin = max(
-                self.CALORIMETRIC_Q_IN_CONFIDENCE_SIGMAS * calorimetric_sem,
-                self.MIN_F_SCALE,
-            )
-            calorimetric_q_in_bounds = (
-                max(0.0, calorimetric_mean - margin),
-                calorimetric_mean + margin,
-            )
-
-        self.q_in_calorimetric_bounds = calorimetric_q_in_bounds
-
-        if heating_count > 0:
-            logger.info(
-                "Boiler thermal calibration: calorimetric Q_in override valid "
-                "for %d/%d heating training timesteps - %s",
-                override_valid_count,
-                heating_count,
-                (
-                    f"mean {float(np.mean(q_in_override[override_valid])):.1f} W "
-                    f"where valid; q_in_nominal_w is bounded to "
-                    f"[{calorimetric_q_in_bounds[0]:.1f}, "
-                    f"{calorimetric_q_in_bounds[1]:.1f}] W around this direct "
-                    f"measurement, not fit freely."
-                )
-                if calorimetric_q_in_bounds is not None
-                else (
-                    f"only {override_valid_count} valid sample(s), too few to "
-                    f"anchor q_in_nominal_w (need "
-                    f"{self.MIN_CALORIMETRIC_Q_IN_SAMPLES}) - fit freely from "
-                    f"the {heating_count - override_valid_count} timestep(s) "
-                    f"lacking a valid override."
-                ),
-            )
-
-        # DIAGNOSTIC: heating timesteps still lacking a calorimetric override
-        # (see prepare()'s `valid` mask - now only flow_lpm <= MIN_FLOW_LPM;
-        # T_supply <= T_return is a valid Q=0 measurement, not a missing
-        # one - confirmed on real data to occur exactly at a heating run's
-        # first sample, a genuine startup transient, not scattered mid-cycle
-        # noise). Only this smaller, genuinely sensor-limited remainder
-        # still relies on q_in_nominal_w's fallback.
-        missing_override = boiler_on & ~override_valid
-        missing_override_count = int(np.sum(missing_override))
-
-        if missing_override_count > 0:
-            logger.info(
-                "Boiler thermal calibration: %d/%d heating timesteps still "
-                "lack a calorimetric override (flow_lpm<=%.1f) and rely on "
-                "q_in_nominal_w.",
-                missing_override_count,
-                heating_count,
-                self.MIN_FLOW_LPM,
-            )
-
-        # A real after-heat tail was directly observed in this installation's own
-        # data: T_top/T_bottom kept rising for ~15 minutes after `state` flipped to
-        # "Uit" (residual heat in the plate exchanger and its loops after the
-        # compressor stops) - a real physical effect the binary boiler_on switch cannot
-        # represent. Samples labeled idle within this window after a heating stop
-        # are not reliable evidence for the passive ambient-loss/mixing parameters:
-        # including them biases UA_top/UA_bottom/UA_mix_idle toward whatever
-        # reconciles a still-rising temperature with an assumed-zero heat input.
-        # Excluded from calibration and its diagnostics only - validate() still
-        # judges the model against this real behavior.
-        last_heating_time = train_df["time"].where(train_df["boiler_on"]).ffill()
-        seconds_since_heating_stop = (
-            (train_df["time"] - last_heating_time).dt.total_seconds().to_numpy()
-        )
-
-        in_post_heating_tail = (~boiler_on) & (
-            seconds_since_heating_stop <= self.POST_HEATING_TAIL_SECONDS
-        )
-        clean_transition = ~in_post_heating_tail[1:]
-
-        decay_windows = self._clean_idle_decay_windows(
-            boiler_on, in_post_heating_tail, median_dt
-        )
-
-        logger.info(
-            "Boiler thermal calibration: %d clean idle decay window(s) of "
-            "%.1fh found - used to identify UA_top/UA_bottom/UA_mix_idle from a "
-            "horizon long enough to clear one-step sensor noise (see "
-            "PASSIVE_DECAY_HORIZON_HOURS). Too few here means those parameters "
-            "remain identified from one-step residuals alone, as before.",
-            len(decay_windows),
-            self.PASSIVE_DECAY_HORIZON_HOURS,
-        )
-
-        measured = np.column_stack([T_top, T_bottom])
-        decay_starts = np.array([start for start, _ in decay_windows], dtype=int)
-        # See _clean_idle_decay_windows: each spans the same number of steps.
-        decay_length = decay_windows[0][1] - decay_windows[0][0] if decay_windows else 0
-
-        def decay_residuals(parameters: np.ndarray) -> np.ndarray:
-            if not decay_windows:
-                return np.empty(0)
-
-            model = _model_from_parameters(parameters, self.volume_l)
-            a_d, drives = _steps(model, T_ambient, boiler_on, dt_seconds)
-
-            # Every window the same length and independent of the others, so
-            # all simulated at once.
-            steps = decay_starts[:, None] + np.arange(decay_length)
-            simulated = _simulate(a_d[steps], drives[steps], measured[decay_starts])
-            actual = measured[decay_starts[:, None] + np.arange(decay_length + 1)]
-
-            return (simulated - actual)[:, 1:].ravel()
-
-        def row_residuals(parameters: np.ndarray) -> np.ndarray:
-            model = _model_from_parameters(parameters, self.volume_l)
-
-            predictions = _predict_next_states(
-                model,
-                T_top,
-                T_bottom,
-                T_ambient,
-                boiler_on,
-                dt_seconds,
-                q_in_override,
-            )
-
-            actual = np.column_stack([T_top[1:], T_bottom[1:]])
-
-            return predictions - actual
-
-        def one_step_residuals(parameters: np.ndarray) -> np.ndarray:
-            return row_residuals(parameters)[clean_transition].ravel()
-
-        def combined_residuals(
-            parameters: np.ndarray, decay_weight: float = 1.0
-        ) -> np.ndarray:
-            return np.concatenate(
-                [
-                    one_step_residuals(parameters),
-                    decay_residuals(parameters) * decay_weight,
-                ]
-            )
-
-        if calorimetric_q_in_bounds is not None:
-            q_in_seed = sum(calorimetric_q_in_bounds) / 2.0
-        else:
-            q_in_seed = self.INITIAL_Q_IN_NOMINAL_W
-
-        x0 = np.array(
-            [
-                self.INITIAL_UA_TOP_W_PER_K,
-                self.INITIAL_UA_BOTTOM_W_PER_K,
-                self.INITIAL_UA_MIX_IDLE_W_PER_K,
-                self.INITIAL_UA_MIX_ACTIVE_W_PER_K,
-                q_in_seed,
-            ]
-        )
-
-        lower_bounds = np.zeros(5)
-
-        c_node = RHO_WATER_KG_PER_L * (self.volume_l / 2.0) * CP_WATER_J_PER_KG_K
-        ua_mix_ceiling = (c_node / (2.0 * median_dt)) * np.log(
-            1.0 / self.NEGLIGIBLE_MIXING_RESIDUAL_FRACTION
-        )
-        if calorimetric_q_in_bounds is not None:
-            q_in_upper = calorimetric_q_in_bounds[1]
-        else:
-            q_in_upper = np.inf
-        upper_bounds = np.array(
-            [np.inf, np.inf, ua_mix_ceiling, ua_mix_ceiling, q_in_upper]
-        )
-        if calorimetric_q_in_bounds is not None:
-            lower_bounds[4] = calorimetric_q_in_bounds[0]
-        # A seed outside the bounds would make least_squares raise outright; the
-        # ceiling is data-dependent (volume/sampling rate) while the seeds are
-        # fixed constants, so this can happen for an unusual installation/interval.
-        x0 = np.clip(x0, lower_bounds, upper_bounds)
-
-        def fit(ua_w_per_k: float | None = None):
-            """(the ordinary fit's parameters, the robust fit, its parameters,
-            f_scale); with ua_w_per_k, UA_top and UA_bottom held at half of it
-            each (see _identify_standing_loss) and only the rest fitted."""
-
-            free = slice(0, 5) if ua_w_per_k is None else slice(2, 5)
-
-            def full(p: np.ndarray) -> np.ndarray:
-                if ua_w_per_k is None:
-                    return p
-
-                return np.r_[ua_w_per_k / 2.0, ua_w_per_k / 2.0, p]
-
-            ordinary_fit = least_squares(
-                lambda p: combined_residuals(full(p)),
-                x0=x0[free],
-                bounds=(lower_bounds[free], upper_bounds[free]),
-            )
-            ordinary_x = full(ordinary_fit.x)
-
-            if not ordinary_fit.success:
-                logger.warning(
-                    "Boiler thermal ordinary fit did not fully converge: %s",
-                    ordinary_fit.message,
-                )
-
-            # Robust refit: downweight timesteps with unusually large one-step
-            # error via a standard robust loss instead of a hand-picked hard
-            # exclusion threshold. f_scale comes from the ordinary fit's own
-            # residual spread (MAD), not an assumed constant. This is
-            # parameter-identification machinery only - it does not claim to
-            # detect tap draws, it just limits their influence on the fit. Kept to
-            # one-step residuals only, same meaning as before decay_residuals
-            # existed.
-            ordinary_residuals = one_step_residuals(ordinary_x)
-
-            f_scale = self.MAD_TO_STD * float(
-                np.median(np.abs(ordinary_residuals - np.median(ordinary_residuals)))
-            )
-
-            f_scale = max(f_scale, self.MIN_F_SCALE)
-
-            # decay_residuals live on a different, much larger natural scale than
-            # one_step_residuals (that is the whole point - see
-            # PASSIVE_DECAY_HORIZON_HOURS). Applying the single f_scale above to both
-            # in the same soft_l1 robust loss would treat every decay residual as an
-            # extreme outlier and suppress exactly the signal just added. Estimating
-            # decay residuals' own MAD-based scale and rescaling them to
-            # one-step-equivalent units before the robust refit (below) keeps the
-            # same soft_l1(f_scale) threshold meaningful for both groups, without
-            # changing where either group's minimum actually is.
-            ordinary_decay_residuals = decay_residuals(ordinary_x)
-
-            if len(ordinary_decay_residuals) > 0:
-                f_scale_decay = self.MAD_TO_STD * float(
-                    np.median(
-                        np.abs(
-                            ordinary_decay_residuals
-                            - np.median(ordinary_decay_residuals)
-                        )
-                    )
-                )
-            else:
-                f_scale_decay = self.MIN_F_SCALE
-
-            f_scale_decay = max(f_scale_decay, self.MIN_F_SCALE)
-            decay_weight = f_scale / f_scale_decay
-
-            # Rows are deliberately not excluded where the tap forecaster predicts a
-            # draw: that forecaster is trained on this model's own residual, and on
-            # 90 days of real data excluding them raised UA_top+UA_bottom from 2.07
-            # to 2.56 W/K, turning the post-heating 6 h cooling bias from +0.05 K
-            # into +0.33 K while validation stayed equal. The robust loss below
-            # already limits the influence of draws.
-
-            robust_fit = least_squares(
-                lambda p: combined_residuals(full(p), decay_weight),
-                x0=ordinary_fit.x,
-                bounds=(lower_bounds[free], upper_bounds[free]),
-                loss="soft_l1",
-                f_scale=f_scale,
-            )
-
-            if not robust_fit.success:
-                logger.warning(
-                    "Boiler thermal robust fit did not fully converge: %s",
-                    robust_fit.message,
-                )
-
-            return ordinary_x, robust_fit, full(robust_fit.x), f_scale
-
-        ordinary_x, robust_fit, parameters, f_scale = fit()
-        self.model = _model_from_parameters(parameters, self.volume_l)
-
-        # The standing loss from the rest after runs needs the cold layer, read
-        # from the runs' heat balance with this first fit's loss; a run's hour
-        # of it is small, and the layer is read again below with the final one.
-        (
-            self.model.cold_layer_fraction,
-            self.model.cold_layer_above_ambient_k,
-            _,
-            self.model.cold_layer_above_top_k,
-        ) = self._identify_cold_layer(df)
         standing_loss = self._identify_standing_loss(train_df)
 
-        if standing_loss is not None:
-            logger.info(
-                "Boiler thermal calibration: standing loss %.2f±%.2f W/K from "
-                "the rest after runs (the first fit gave %.2f W/K); UA_top and "
-                "UA_bottom held at half of it each.",
-                standing_loss[0],
-                standing_loss[1],
-                self.model.ua_top_w_per_k + self.model.ua_bottom_w_per_k,
-            )
-            ordinary_x, robust_fit, parameters, f_scale = fit(standing_loss[0])
+        if standing_loss is None:
+            raise ValueError("No rest after a tank run to read its standing loss from.")
 
-        # Purely informational: how much idle-period training data deviates from the
-        # ambient-loss/mixing model by more than the robust fit already discounts.
-        # This is NOT proven tap-water usage - a temperature residual alone cannot
-        # distinguish a real draw from e.g. an unmodeled disturbance or the ambient
-        # sensor not representing the true local boundary temperature (see the
-        # bottom-node anomaly noted during model design). Reported as candidate
-        # excess heat loss so the robust fit's behavior is inspectable, not asserted
-        # as a validated finding.
-        # Same post-heating-tail exclusion as the fit itself: those rows are already
-        # known to be unreliable idle evidence, so they must not also inflate this
-        # diagnostic's flag count.
-        full_row_residuals = row_residuals(ordinary_x)
-        idle_mask_train = (~boiler_on[:-1]) & clean_transition
-        idle_indices = np.nonzero(idle_mask_train)[0]
-        idle_row_residuals = full_row_residuals[idle_mask_train]
-
-        if len(idle_row_residuals) > 0:
-            flagged = np.any(
-                np.abs(idle_row_residuals)
-                > self.EXCESS_LOSS_FLAG_SCALE_MULTIPLE * f_scale,
-                axis=1,
-            )
-            excess_loss_candidates = int(np.sum(flagged))
-
-            # Clustering diagnostic (does NOT affect the fit): a real multi-sample
-            # disturbance (e.g. a shower lasting several sampling intervals, plus its
-            # equilibration tail) should leave RUNS of consecutive flagged idle
-            # timesteps, not isolated single-sample spikes. Compared against the
-            # baseline a purely random scatter at the same flag rate would produce
-            # (~2p of flagged points adjacent to another flagged point, for small p),
-            # this helps distinguish "many short real disturbances" from "isolated
-            # sensor noise/outliers" - it still cannot prove either is tap water.
-            flagged_indices = idle_indices[flagged]
-            clustered_fraction = float("nan")
-            expected_by_chance = float("nan")
-
-            if len(flagged_indices) > 1:
-                adjacent = np.diff(flagged_indices) == 1
-                in_run = np.zeros(len(flagged_indices), dtype=bool)
-                in_run[:-1] |= adjacent
-                in_run[1:] |= adjacent
-                clustered_fraction = float(np.mean(in_run))
-                flag_rate = excess_loss_candidates / len(idle_row_residuals)
-                expected_by_chance = float(1.0 - (1.0 - flag_rate) ** 2)
-
-            # Asymmetry diagnostic (does NOT affect the fit): a real tap draw injects
-            # cold mains water at the BOTTOM of the tank, so it should predominantly
-            # disturb T_bottom, not T_top. A systematic model misspecification (e.g.
-            # the UA_top/UA_bottom split being only weakly identified when the two
-            # nodes track closely) instead tends to mispredict both nodes by a
-            # comparable amount. This ratio still cannot prove tap water, but a large
-            # bottom/top ratio is the more direct, mechanism-specific signature.
-            bottom_top_ratio = float("nan")
-
-            if excess_loss_candidates > 0:
-                mean_abs_top = float(np.mean(np.abs(idle_row_residuals[flagged, 0])))
-                mean_abs_bottom = float(np.mean(np.abs(idle_row_residuals[flagged, 1])))
-                if mean_abs_top > 0:
-                    bottom_top_ratio = mean_abs_bottom / mean_abs_top
-
-            logger.info(
-                "Boiler thermal calibration: %d/%d idle training timesteps show "
-                "excess heat loss unexplained by the ambient-loss/mixing model "
-                "(candidate data contamination, e.g. undetected tap draws - NOT a "
-                "validated count of tap events; the robust fit below already limits "
-                "their influence). %.0f%% of flagged timesteps are adjacent to "
-                "another flagged timestep, vs. %.0f%% expected by pure chance at "
-                "this flag rate - well above chance suggests multi-sample real "
-                "disturbances rather than isolated sensor noise (still not proof). "
-                "Mean |residual| bottom/top ratio among flagged timesteps: %.2f - "
-                "well above 1 points to cold water entering at the bottom (real "
-                "draws); close to 1 points to a model/fit issue affecting both "
-                "nodes similarly instead.",
-                excess_loss_candidates,
-                len(idle_row_residuals),
-                clustered_fraction * 100,
-                expected_by_chance * 100,
-                bottom_top_ratio,
-            )
-
-        std_errors = self._parameter_std_errors(robust_fit)
-
-        if standing_loss is not None:
-            std_errors = np.r_[
-                standing_loss[1] / 2.0, standing_loss[1] / 2.0, std_errors
-            ]
-
-        parameter_names = [
-            "ua_top_w_per_k",
-            "ua_bottom_w_per_k",
-            "ua_mix_idle_w_per_k",
-            "ua_mix_active_w_per_k",
-            "q_in_nominal_w",
-        ]
-
-        self.parameter_std_errors = dict(
-            zip(parameter_names, std_errors.tolist(), strict=True)
+        self.model = BoilerThermalModel(
+            volume_l=self.volume_l,
+            ua_w_per_k=standing_loss[0],
+            q_in_nominal_w=float(df.loc[heating, "q_in_override_w"].mean()),
         )
-
         logger.info(
-            "Boiler thermal parameters calibrated: "
-            "UA_top=%.3f±%.3f W/K, UA_bottom=%.3f±%.3f W/K, "
-            "UA_mix_idle=%.3f±%.3f W/K, UA_mix_active=%.1f±%.1f W/K, "
-            "Q_in=%.1f±%.1f W",
-            parameters[0],
-            std_errors[0],
-            parameters[1],
-            std_errors[1],
-            parameters[2],
-            std_errors[2],
-            parameters[3],
-            std_errors[3],
-            parameters[4],
-            std_errors[4],
+            "Boiler thermal calibration: standing loss %.2f±%.2f W/K from the "
+            "rest after runs; %.0f W going in over whole runs.",
+            *standing_loss,
+            self.model.q_in_nominal_w,
         )
-
-        self.model = _model_from_parameters(parameters, self.volume_l)
-
         steady_w, ramp_seconds = self._identify_heat_input_ramp(df)
         self.model.q_in_steady_w = steady_w
         self.model.q_in_ramp_seconds = ramp_seconds
@@ -1192,7 +524,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             )
         ).ffill()
         energy_temperature_c = onset_temperature_c + heat_so_far_j / (
-            RHO_WATER_KG_PER_L * self.model.volume_l * CP_WATER_J_PER_KG_K
+            water_j_per_k(self.model.volume_l)
         )
         margin = (
             pd.to_numeric(df["T_supply"], errors="coerce").reset_index(drop=True)
@@ -1273,24 +605,32 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
     # at 21-22 h, and 1% even with nobody home (timed appliances, trackers).
     DRAW_BOTTOM_DROP_K = 1.0
     DRAW_WINDOW = pd.Timedelta(minutes=15)
+    # Where the standing loss's fit starts (W/K): an insulated 200 l
+    # cylinder's order, which the fit moves off - one parameter, smooth in it.
+    INITIAL_UA_W_PER_K = 2.0
     # A run's rest cools the tank a few sensor steps (TANK_SENSOR_RESOLUTION_K),
-    # so the loss is only seen over many: on real data the two halves of 113
-    # runs put it at 3.3 and 2.9 W/K. With fewer, the fit is left as it was.
-    MIN_STANDING_LOSS_RUNS = 30
+    # so where the sensors sit in it shows only over many rests: fewer leave
+    # the thermocline unidentified. On real data the two halves of 113 runs
+    # put even the standing loss at 3.3 and 2.9 W/K.
+    MIN_THERMOCLINE_RESTS = 30
 
     def _identify_standing_loss(self, df: pd.DataFrame) -> tuple[float, float] | None:
         """(the tank's heat loss coefficient to its surroundings W/K, its
-        standard error) from the tank at rest after its runs; None with too few
-        such runs or no cold layer identified.
+        standard error) from the tank at rest after its runs; None without
+        such a rest. Fewer rests leave it noisier, not biased: its standard
+        error says how well they pin it down.
 
-        Read from the heat the tank holds - its mixed temperature, the cold
-        layer included (see BoilerThermalModel.mixed_temperature) - as the
-        single tank the plan heats (see physics.lumped_tank_state_space), not
-        from its two sensors: the heat is what the runs' balance closes on.
-        Through the sensors, the layer a node of its own warming against the
-        tank, the loss came out 1.8-2.1 W/K, and a tank carried on from its
-        last tap at that loss went into the next run 2.7 K warmer than the
-        run's own heat balance put it (78 runs, Jul-Oct 2026).
+        Read as the single tank the plan heats (see
+        physics.lumped_tank_state_space), at its sensors' average: a run
+        leaves the tank mixed and no draw has come since. Through the sensors
+        as nodes of their own, the cold layer warming against the tank, the
+        loss came out 1.8-2.1 W/K, and a tank carried on from its last tap at
+        that loss went into the next run 2.7 K warmer than the run's own heat
+        balance put it (78 runs, Jul-Oct 2026). With the cold layer counted
+        (see BoilerThermalModel.mixed_temperature) it came out 2.42 W/K
+        instead of 2.22, and the later 20% of rests, not fitted on, 4 h on
+        -0.13 K off (MAE 0.20) instead of -0.05 (0.17) (22 rests, Oct-Dec
+        2026).
 
         Over the rest that follows a run - from the tank settled until the next
         draw (DRAW_BOTTOM_DROP_K) or run - which is what a run has to carry the
@@ -1308,14 +648,9 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         in October.
         """
 
-        model = self.model
-
-        if model is None or model.cold_layer_fraction is None:
-            return None
-
         boiler_on = df["boiler_on"].to_numpy(dtype=bool)
-        top = df["T_top"].to_numpy(dtype=float)
         bottom = df["T_bottom"].to_numpy(dtype=float)
+        heat_c = (df["T_top"].to_numpy(dtype=float) + bottom) / 2.0
         ambient = df["T_ambient"].to_numpy(dtype=float)
         dt = df["dt_seconds"].to_numpy(dtype=float)
         bottom_c = pd.Series(bottom, index=df["time"])
@@ -1323,12 +658,6 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             bottom_c.rolling(self.DRAW_WINDOW).max() - bottom_c
             >= self.DRAW_BOTTOM_DROP_K
         ).to_numpy()
-        heat_c = model.mixed_temperature(
-            top,
-            bottom,
-            ambient,
-            tank_stratification_k(top, bottom, boiler_on, elapsed_seconds(df)),
-        )
         rests = []
 
         for _, _, settled in self._run_balance_spans(df):
@@ -1340,11 +669,11 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             if end > settled:
                 rests.append(np.arange(settled, end + 1))
 
-        if len(rests) < self.MIN_STANDING_LOSS_RUNS:
+        if not rests:
             return None
 
         def residuals(p: np.ndarray) -> np.ndarray:
-            (rate,) = lumped_tank_state_space(model.volume_l, p[0])[0][0]
+            (rate,) = lumped_tank_state_space(self.volume_l, p[0])[0][0]
             errors = []
 
             for rest in rests:
@@ -1361,9 +690,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             return np.concatenate(errors)
 
         fit = least_squares(
-            residuals,
-            [model.ua_top_w_per_k + model.ua_bottom_w_per_k],
-            bounds=([0.0], [np.inf]),
+            residuals, [self.INITIAL_UA_W_PER_K], bounds=([0.0], [np.inf])
         )
 
         return float(fit.x[0]), float(self._parameter_std_errors(fit)[0])
@@ -1378,8 +705,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         water is the tank as its run left it, settled and mixed, cooling on
         the standing loss the plan coasts with; the tank's heat is its mixed
         temperature, the draws' share of it the cold water's. Nones with
-        fewer rests than the standing loss needs or no cold layer
-        identified.
+        fewer than MIN_THERMOCLINE_RESTS rests or no cold layer identified.
 
         The front, not the cold layer's share, sets what the sensors read: a
         draw takes hot water from the top and lets mains water in at the
@@ -1401,9 +727,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         mixed_c = model.mixed_temperature(
             top, bottom, ambient, tank_stratification_k(top, bottom, boiler_on, seconds)
         )
-        (rate,) = lumped_tank_state_space(
-            model.volume_l, model.ua_top_w_per_k + model.ua_bottom_w_per_k
-        )[0][0]
+        (rate,) = lumped_tank_state_space(model.volume_l, model.ua_w_per_k)[0][0]
         step_s = MPCConfig().step_hours * 3600.0
         rows, hot_c, mains_c = [], [], []
 
@@ -1437,7 +761,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
                 )
             )
 
-        if len(rows) < self.MIN_STANDING_LOSS_RUNS:
+        if len(rows) < self.MIN_THERMOCLINE_RESTS:
             return None, None, None
 
         rest = np.concatenate(rows)
@@ -1539,13 +863,8 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             pd.to_numeric(df["q_in_override_w"], errors="coerce").fillna(0.0).to_numpy()
             * step_s
         )
-        loss_j = (
-            self.model.ua_top_w_per_k * (top - T_ambient)
-            + self.model.ua_bottom_w_per_k * (bottom - T_ambient)
-        ) * step_s
-        heat_capacity_j_per_k = (
-            RHO_WATER_KG_PER_L * self.model.volume_l * CP_WATER_J_PER_KG_K
-        )
+        loss_j = self.model.ua_w_per_k * (average - T_ambient) * step_s
+        heat_capacity_j_per_k = water_j_per_k(self.model.volume_l)
         settled = {i: k for i, _, k in self._run_balance_spans(df)}
         onsets = np.flatnonzero(on & ~np.r_[False, on[:-1]])
         rise_c = heat_c = 0.0
@@ -1650,13 +969,9 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         stratification = tank_stratification_k(
             top, bottom, df["boiler_on"].to_numpy(dtype=bool), seconds
         )
-        loss_w = self.model.ua_top_w_per_k * (
-            top - ambient
-        ) + self.model.ua_bottom_w_per_k * (bottom - ambient)
+        loss_w = self.model.ua_w_per_k * ((top + bottom) / 2.0 - ambient)
         net_j = (heat_w.to_numpy() - loss_w) * step_s
-        heat_capacity_j_per_k = (
-            RHO_WATER_KG_PER_L * self.model.volume_l * CP_WATER_J_PER_KG_K
-        )
+        heat_capacity_j_per_k = water_j_per_k(self.model.volume_l)
         starts = []
 
         for i, _, k in self._run_balance_spans(df):
@@ -1938,8 +1253,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         .mixed_temperature) - with the run's real on/off timing. Returns planned
         minus real tank (K) after one MPC step (MPCConfig.step_hours - the step
         the optimizer actually executes) and PLANNER_CHECK_SETTLE_S after the run
-        ends - the checks that matter for planning, which the two-node rollout
-        in validate() does not make.
+        ends - the checks that matter for planning.
 
         Both against the tank's heat, not the sensors: a run stirs the cold
         layer up past them, and their average fell 4 K below the plan in the
@@ -1952,9 +1266,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         """
 
         model = self.model
-        a, b = lumped_tank_state_space(
-            model.volume_l, model.ua_top_w_per_k + model.ua_bottom_w_per_k
-        )
+        a, b = lumped_tank_state_space(model.volume_l, model.ua_w_per_k)
         seconds = elapsed_seconds(df)
         top = df["T_top"].to_numpy(dtype=float)
         bottom = df["T_bottom"].to_numpy(dtype=float)
@@ -1964,13 +1276,9 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             top, bottom, T_ambient, tank_stratification_k(top, bottom, on, seconds)
         )
         heat_w = pd.to_numeric(df["q_in_override_w"], errors="coerce").to_numpy()
-        loss_w = model.ua_top_w_per_k * (top - T_ambient) + model.ua_bottom_w_per_k * (
-            bottom - T_ambient
-        )
+        loss_w = model.ua_w_per_k * ((top + bottom) / 2.0 - T_ambient)
         net_j = (np.where(on, heat_w, 0.0) - loss_w) * np.r_[np.diff(seconds), 0.0]
-        heat_capacity_j_per_k = (
-            RHO_WATER_KG_PER_L * model.volume_l * CP_WATER_J_PER_KG_K
-        )
+        heat_capacity_j_per_k = water_j_per_k(model.volume_l)
         booster = (
             df["booster_on"].to_numpy(dtype=bool)
             if "booster_on" in df.columns
@@ -2072,248 +1380,18 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
 
         return np.array(first_step_errors), np.array(run_end_errors)
 
-    def validate(
-        self, df: pd.DataFrame, horizon_hours: float = 2.0
-    ) -> dict[str, float]:
-        df = self.prepare(df)
+    def validate(self, df: pd.DataFrame) -> dict[str, float]:
+        """The plan's tank on the runs of the later share of `df` the
+        calibration left out (see _planner_run_errors): planned minus real (K),
+        median and mean absolute, after the first plan step and after the run."""
 
         if self.model is None:
             raise RuntimeError("Model must be calibrated before validation.")
 
-        if len(df) < 2:
-            raise ValueError("Not enough data points for validation.")
+        df = self._within_gaps(self.prepare(df))
+        test_df = df.iloc[int(len(df) * self.TRAIN_RATIO) :].reset_index(drop=True)
 
-        if horizon_hours <= 0:
-            raise ValueError("horizon_hours must be greater than zero.")
-
-        median_dt = df["dt_seconds"].median()
-
-        df = df[df["dt_seconds"] <= self.MAX_DT_SECONDS_MULTIPLE * median_dt].copy()
-
-        df = df.reset_index(drop=True)
-
-        split_index = int(len(df) * self.TRAIN_RATIO)
-
-        test_df = df.iloc[split_index:].reset_index(drop=True)
-
-        if len(test_df) < 2:
-            raise ValueError("No validation data available.")
-
-        T_top_measured = test_df["T_top"].to_numpy(dtype=float)
-        T_bottom_measured = test_df["T_bottom"].to_numpy(dtype=float)
-        T_ambient = test_df["T_ambient"].to_numpy(dtype=float)
-        boiler_on = test_df["boiler_on"].to_numpy(dtype=bool)
-        dt_seconds = test_df["dt_seconds"].to_numpy(dtype=float)
-        q_in_override = test_df["q_in_override_w"].to_numpy(dtype=float)
-
-        # Receding-horizon rollout: re-anchor to the real measured state every
-        # horizon_hours and only simulate forward that far, instead of one long
-        # open-loop rollout over the whole validation set. This matches how the model
-        # is actually meant to be used (an MPC re-solves from real sensor readings at
-        # every control step); it is also a physical necessity, not a convenience -
-        # this model has no way to represent tap draws (the dominant real heat-removal
-        # mechanism between heating cycles), so an open-loop rollout spanning many
-        # cycles inevitably accumulates that unmodeled energy and diverges regardless
-        # of how correct the passive-loss/mixing dynamics are.
-        samples_per_window = max(round(horizon_hours * 3600.0 / median_dt), 2)
-
-        simulated_windows = []
-        measured_windows = []
-        boiler_on_windows = []
-
-        for start in range(0, len(test_df) - 1, samples_per_window):
-            end = min(start + samples_per_window, len(test_df))
-
-            if end - start < 2:
-                continue
-
-            window_simulated = _rollout(
-                self.model,
-                T_top_measured[start],
-                T_bottom_measured[start],
-                T_ambient[start:end],
-                boiler_on[start:end],
-                dt_seconds[start:end],
-                q_in_override[start:end],
-            )
-
-            simulated_windows.append(window_simulated)
-            measured_windows.append(
-                np.column_stack(
-                    [T_top_measured[start:end], T_bottom_measured[start:end]]
-                )
-            )
-            boiler_on_windows.append(boiler_on[start:end])
-
-        simulated = np.concatenate(simulated_windows)
-        window_measured = np.concatenate(measured_windows)
-        window_boiler_on = np.concatenate(boiler_on_windows)
-
-        measured = np.concatenate([window_measured[:, 0], window_measured[:, 1]])
-        predicted = np.concatenate([simulated[:, 0], simulated[:, 1]])
-
-        r2 = r2_score(measured, predicted)
-        mae = mean_absolute_error(measured, predicted)
-        rmse = root_mean_squared_error(measured, predicted)
-
-        logger.info(
-            "Boiler thermal validation (%.1fh receding-horizon rollout, %d windows): "
-            "R2=%.4f, MAE=%.4f, RMSE=%.4f",
-            horizon_hours,
-            len(simulated_windows),
-            r2,
-            mae,
-            rmse,
-        )
-
-        # Prediction error split by segment, not a claim about detected tap events:
-        # this reports how well the model tracks reality while actively heating vs.
-        # idle, given the real (draw-driven) boiler_on trajectory - it does not label
-        # any individual residual as a validated draw.
-        def _segment_metrics(mask: np.ndarray) -> dict[str, float]:
-            if not np.any(mask) or np.sum(mask) < 2:
-                return {"r2": float("nan"), "mae": float("nan"), "rmse": float("nan")}
-
-            seg_measured = np.concatenate(
-                [window_measured[mask, 0], window_measured[mask, 1]]
-            )
-            seg_predicted = np.concatenate([simulated[mask, 0], simulated[mask, 1]])
-
-            return {
-                "r2": r2_score(seg_measured, seg_predicted),
-                "mae": mean_absolute_error(seg_measured, seg_predicted),
-                "rmse": root_mean_squared_error(seg_measured, seg_predicted),
-            }
-
-        idle_metrics = _segment_metrics(~window_boiler_on)
-        sww_metrics = _segment_metrics(window_boiler_on)
-
-        logger.info(
-            "Boiler thermal validation by segment: idle R2=%.4f MAE=%.4f RMSE=%.4f "
-            "(n=%d) | SWW R2=%.4f MAE=%.4f RMSE=%.4f (n=%d)",
-            idle_metrics["r2"],
-            idle_metrics["mae"],
-            idle_metrics["rmse"],
-            int(np.sum(~window_boiler_on)),
-            sww_metrics["r2"],
-            sww_metrics["mae"],
-            sww_metrics["rmse"],
-            int(np.sum(window_boiler_on)),
-        )
-
-        # Physical plausibility: a bare, uninsulated 200L cylinder has a surface area
-        # on the order of ~2 m^2 per node and a combined convective+radiative surface
-        # coefficient on the order of 5-10 W/(m^2 K), giving a loose upper bound of
-        # roughly 20 W/K for a completely uninsulated tank. Any calibrated UA well
-        # above that is not "a better fit" - it signals a misspecified model or data
-        # issue (CLAUDE.md: a better fit is not evidence of a better physical model).
-        uninsulated_ua_ceiling_w_per_k = 20.0
-
-        implausible_ua = (
-            self.model.ua_top_w_per_k > uninsulated_ua_ceiling_w_per_k
-            or self.model.ua_bottom_w_per_k > uninsulated_ua_ceiling_w_per_k
-        )
-
-        if implausible_ua:
-            logger.warning(
-                "Boiler thermal validation: UA_top=%.2f or UA_bottom=%.2f W/K exceeds "
-                "the loose uninsulated-tank ceiling (%.1f W/K) - check the model "
-                "structure and ambient sensor placement before trusting this fit.",
-                self.model.ua_top_w_per_k,
-                self.model.ua_bottom_w_per_k,
-                uninsulated_ua_ceiling_w_per_k,
-            )
-
-        # calibrate() already hard-bounds UA_mix_idle/UA_mix_active at the same
-        # sampling-resolution ceiling (see NEGLIGIBLE_MIXING_RESIDUAL_FRACTION), so
-        # landing near it means the fit wanted to go further - a sign the mixing
-        # dynamics are not reliably captured by this data, not a genuine finding.
-        c_node = RHO_WATER_KG_PER_L * (self.model.volume_l / 2.0) * CP_WATER_J_PER_KG_K
-        ua_mix_ceiling = (c_node / (2.0 * median_dt)) * np.log(
-            1.0 / self.NEGLIGIBLE_MIXING_RESIDUAL_FRACTION
-        )
-
-        implausible_mixing = (
-            self.model.ua_mix_idle_w_per_k >= 0.9 * ua_mix_ceiling
-            or self.model.ua_mix_active_w_per_k >= 0.9 * ua_mix_ceiling
-        )
-
-        if implausible_mixing:
-            logger.warning(
-                "Boiler thermal validation: UA_mix_idle=%.2f or UA_mix_active=%.2f "
-                "W/K is pinned near the sampling-resolution ceiling (%.1f W/K) - "
-                "the mixing dynamics are effectively unconstrained by this data, "
-                "not a confirmed physical finding.",
-                self.model.ua_mix_idle_w_per_k,
-                self.model.ua_mix_active_w_per_k,
-                ua_mix_ceiling,
-            )
-
-        # calibrate() anchors q_in_nominal_w to a calorimetric confidence interval
-        # whenever enough direct measurements exist (see
-        # MIN_CALORIMETRIC_Q_IN_SAMPLES); landing at its edge means the heating
-        # timesteps lacking a valid override disagree with that direct
-        # measurement, so the bound itself - not a free fit - determined this
-        # value. Not necessarily wrong (the interval is centered on a real
-        # measurement), but worth surfacing rather than reporting a std_error
-        # that assumes an unconstrained optimum.
-        implausible_q_in = False
-
-        if self.q_in_calorimetric_bounds is not None:
-            lower, upper = self.q_in_calorimetric_bounds
-            width = upper - lower
-            implausible_q_in = width > 0 and (
-                self.model.q_in_nominal_w - lower <= 0.05 * width
-                or upper - self.model.q_in_nominal_w <= 0.05 * width
-            )
-
-            if implausible_q_in:
-                logger.warning(
-                    "Boiler thermal validation: q_in_nominal_w=%.1f W is pinned "
-                    "at the edge of its calorimetric confidence interval "
-                    "[%.1f, %.1f] W - the heating timesteps lacking a valid "
-                    "calorimetric override disagree with the directly measured "
-                    "average, so this edge value (not a free fit) determines "
-                    "it; investigate those timesteps if this matters for "
-                    "planning.",
-                    self.model.q_in_nominal_w,
-                    lower,
-                    upper,
-                )
-
-        # A parameter whose standard error exceeds its own point estimate is not
-        # meaningfully pinned down by the data - report it explicitly rather than
-        # letting a precise-looking number hide that (see calibrate()'s docstring
-        # note on UA_mix_idle's identifiability from short idle windows).
-        weakly_identified = 0
-
-        if self.parameter_std_errors is not None:
-            parameter_values = {
-                "ua_top_w_per_k": self.model.ua_top_w_per_k,
-                "ua_bottom_w_per_k": self.model.ua_bottom_w_per_k,
-                "ua_mix_idle_w_per_k": self.model.ua_mix_idle_w_per_k,
-                "ua_mix_active_w_per_k": self.model.ua_mix_active_w_per_k,
-                "q_in_nominal_w": self.model.q_in_nominal_w,
-            }
-
-            for name, std_error in self.parameter_std_errors.items():
-                if not np.isfinite(std_error) or std_error > abs(
-                    parameter_values[name]
-                ):
-                    weakly_identified += 1
-                    logger.warning(
-                        "Boiler thermal validation: %s is weakly identified "
-                        "(std error %.4g vs. estimate %.4g) - treat as order of "
-                        "magnitude, not a precise value.",
-                        name,
-                        std_error,
-                        parameter_values[name],
-                    )
-
-        # The two-node rollout above uses measured heat input where available;
-        # MPCOptimizer plans with the single-node model and the DHW COP
-        # model's heat line instead, so that model is scored separately, per
-        # real heating run. Imported here: features.cop imports this module.
+        # Imported here: features.cop imports this module.
         from features.cop import HeatPumpCOPIdentifier
 
         cop = HeatPumpCOPIdentifier(key="dhw")
@@ -2346,119 +1424,64 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             run_end_mae_k,
         )
 
-        result = {
-            "r2": r2,
-            "mae": mae,
-            "rmse": rmse,
+        return {
             "planner_first_step_bias_k": first_step_bias_k,
             "planner_first_step_mae_k": first_step_mae_k,
             "planner_run_end_bias_k": run_end_bias_k,
             "planner_run_end_mae_k": run_end_mae_k,
-            "r2_idle": idle_metrics["r2"],
-            "mae_idle": idle_metrics["mae"],
-            "rmse_idle": idle_metrics["rmse"],
-            "r2_sww": sww_metrics["r2"],
-            "mae_sww": sww_metrics["mae"],
-            "rmse_sww": sww_metrics["rmse"],
-            "implausible_ua": float(implausible_ua),
-            "implausible_mixing": float(implausible_mixing),
-            "implausible_q_in": float(implausible_q_in),
-            "weakly_identified_parameters": float(weakly_identified),
         }
 
-        if self.parameter_std_errors is not None:
-            result.update(
-                {
-                    f"std_error_{name}": value
-                    for name, value in self.parameter_std_errors.items()
-                }
-            )
-
-        return result
-
     def excess_loss_w(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Per-timestep one-step-ahead unexplained heat-loss power (W) during idle
-        periods, using the currently calibrated model - the same physical quantity
-        already computed internally during calibrate()'s diagnostics, exposed here
-        for reuse (e.g. as a training signal for a separate tap-draw forecaster).
+        """The heat the tank lost at rest beyond its standing loss (W), per row
+        of a prepared `df` after the first ("time", "excess_loss_w"): what tap
+        draws take, mains water let in for hot water drawn off. The tank is the
+        one node the plan heats (see physics.lumped_tank_state_space), its heat
+        its mixed temperature, the cold layer below the sensors included (see
+        BoilerThermalModel.mixed_temperature): tapping fills that layer from
+        the bottom, and the sensors' own average saw a median 68% of the heat
+        taps took between runs on real data. Positive is a tank that lost more
+        than its standing loss.
 
-        `df` must already be prepared (see prepare()). Returns a DataFrame with
-        "time" and "excess_loss_w" columns, one row shorter than `df` (there is no
-        prediction for the first row). Values are signed and not clipped at 0:
-        sensor noise then averages out instead of only its positive half counting
-        as heat loss (on real data clipping raised the mean from 99 to 147 W). They
-        are NaN while boiler_on - a real
-        draw during active heating is confounded with Q_in and out of scope, same
-        as the calibration diagnostics. This does NOT prove tap-water usage any
-        more than the calibration diagnostics do - it is the same unproven,
-        candidate signal, just exposed per-timestep instead of only summarized.
-
-        A real, additional confound (found on real data, not yet corrected
-        for): UA_top/UA_bottom are constants (Newton's law of cooling, loss
-        linear in T-T_ambient), but real natural-convection heat transfer to
-        ambient air can scale
-        super-linearly with T-T_ambient (the convective coefficient itself
-        rises with temperature). On real data, the flag rate at a large vs.
-        small starting T-T_ambient was 51.8% vs. 19.2% - a far larger gap than
-        the presence-based (39.0% vs. 34.7%) or gradient-based (20.7% vs.
-        50.3%, itself likely confounded by temperature - a small gradient
-        often just means "recently heated, still hot") comparisons. This means
-        a meaningful share of excess_loss_w is plausibly this modeling gap, not
-        tap draws - not yet corrected, since representing it properly would
-        make the ODE nonlinear in T, breaking the exact linear ZOH
-        discretization this module (and the MPC optimizer) relies on
-        throughout. Treat this quantity - and anything trained on it, e.g.
-        TapForecaster - as a mix of both effects, not a pure tap-draw signal.
-        """
+        Signed, not clipped at 0: sensor noise then averages out instead of
+        only its positive half counting as heat lost (on real data clipping
+        raised the mean from 99 to 147 W). NaN while the tank heats, where a
+        draw cannot be told from the heat going in."""
 
         if self.model is None:
             raise RuntimeError(
                 "Model must be calibrated before estimating excess loss."
             )
 
-        T_top = df["T_top"].to_numpy(dtype=float)
-        T_bottom = df["T_bottom"].to_numpy(dtype=float)
-        T_ambient = df["T_ambient"].to_numpy(dtype=float)
+        top = df["T_top"].to_numpy(dtype=float)
+        bottom = df["T_bottom"].to_numpy(dtype=float)
+        ambient = df["T_ambient"].to_numpy(dtype=float)
         boiler_on = df["boiler_on"].to_numpy(dtype=bool)
-        dt_seconds = df["dt_seconds"].to_numpy(dtype=float)
-        q_in_override = (
-            df["q_in_override_w"].to_numpy(dtype=float)
-            if "q_in_override_w" in df.columns
-            else None
-        )
-
-        predictions = _predict_next_states(
-            self.model, T_top, T_bottom, T_ambient, boiler_on, dt_seconds, q_in_override
-        )
-        # The heat the tank holds is its mixed temperature, cold layer below the
-        # sensors included (see BoilerThermalModel.mixed_temperature): tapping
-        # fills that layer from the bottom, and the sensors' own average saw a
-        # median 68% of the heat taps took between runs on real data. Without
-        # a calibrated layer this is that same average. Positive = the tank lost
-        # more than the model predicts.
-        # The prediction taps nothing, so it keeps the layer the tank had; both
-        # at the same surroundings, which a draw does not change.
+        dt_seconds = df["dt_seconds"].to_numpy(dtype=float)[1:]
         stratification = tank_stratification_k(
-            T_top, T_bottom, boiler_on, elapsed_seconds(df)
+            top, bottom, boiler_on, elapsed_seconds(df)
         )
-        residual_k = self.model.mixed_temperature(
-            predictions[:, 0], predictions[:, 1], T_ambient[1:], stratification[:-1]
-        ) - self.model.mixed_temperature(
-            T_top[1:], T_bottom[1:], T_ambient[1:], stratification[1:]
+        # Both at the surroundings the row ends at: the layer's effective
+        # temperature follows them (see BoilerThermalModel.mixed_temperature),
+        # and the room around the tank cooling at night is no draw.
+        before_c, after_c = (
+            self.model.mixed_temperature(
+                top[rows], bottom[rows], ambient[1:], stratification[rows]
+            )
+            for rows in (slice(None, -1), slice(1, None))
         )
-
-        heat_capacity_j_per_k = (
-            RHO_WATER_KG_PER_L * self.model.volume_l * CP_WATER_J_PER_KG_K
+        (rate,) = lumped_tank_state_space(self.model.volume_l, self.model.ua_w_per_k)[
+            0
+        ][0]
+        decay = np.exp(rate * dt_seconds)
+        predicted_c = decay * before_c + (1.0 - decay) * ambient[:-1]
+        excess_w = (
+            (predicted_c - after_c) * water_j_per_k(self.model.volume_l) / dt_seconds
         )
-        excess_power_w = residual_k * heat_capacity_j_per_k / dt_seconds[1:]
-
-        idle_mask = ~boiler_on[:-1]
-        excess_power_w = np.where(idle_mask, excess_power_w, np.nan)
 
         return pd.DataFrame(
             {
                 "time": df["time"].to_numpy()[1:],
-                "excess_loss_w": excess_power_w,
+                "excess_loss_w": np.where(boiler_on[:-1], np.nan, excess_w),
             }
         )
 

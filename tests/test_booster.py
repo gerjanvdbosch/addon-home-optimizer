@@ -75,10 +75,7 @@ def test_a_defrost_is_not_the_booster():
 
 MIXING_MODEL = BoilerThermalModel(
     volume_l=200.0,
-    ua_top_w_per_k=1.0,
-    ua_bottom_w_per_k=1.0,
-    ua_mix_idle_w_per_k=0.1,
-    ua_mix_active_w_per_k=500.0,
+    ua_w_per_k=2.0,
     q_in_nominal_w=6000.0,
     cold_layer_fraction=0.35,
     cold_layer_above_ambient_k=-5.0,
@@ -159,7 +156,7 @@ def test_the_cold_layer_is_learned_from_each_runs_closed_heat_balance():
             time += step
 
     identifier = BoilerThermalIdentifier()
-    identifier.model = replace(MIXING_MODEL, ua_top_w_per_k=0.0, ua_bottom_w_per_k=0.0)
+    identifier.model = replace(MIXING_MODEL, ua_w_per_k=0.0)
     fraction, above_ambient_k, spread_k, _ = identifier._identify_cold_layer(
         pd.DataFrame(rows)
     )
@@ -395,10 +392,7 @@ def test_cop_fit_excludes_booster_rows_recognised_without_a_sensor():
 
 BOOSTER_MODEL = BoilerThermalModel(
     volume_l=200.0,
-    ua_top_w_per_k=0.15,
-    ua_bottom_w_per_k=0.20,
-    ua_mix_idle_w_per_k=0.03,
-    ua_mix_active_w_per_k=9638.6,
+    ua_w_per_k=0.35,
     q_in_nominal_w=3700.0,
     heat_pump_max_tank_temperature_c=55.0,
     max_tank_temperature_c=60.0,

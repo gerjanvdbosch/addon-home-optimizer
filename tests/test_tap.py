@@ -7,17 +7,14 @@ import pytest
 
 from domain.dynamics import discretize_zoh
 from domain.models import BoilerThermalModel
-from domain.physics import mains_water_temperature_c, tank_state_space
+from domain.physics import lumped_tank_state_space, mains_water_temperature_c
 from domain.time import LOCAL_TIMEZONE
 from features.boiler import BoilerThermalIdentifier
 from features.tap import TapForecaster
 
 TRUE_MODEL = BoilerThermalModel(
     volume_l=200.0,
-    ua_top_w_per_k=0.15,
-    ua_bottom_w_per_k=0.20,
-    ua_mix_idle_w_per_k=0.03,
-    ua_mix_active_w_per_k=9638.6,
+    ua_w_per_k=0.35,
     q_in_nominal_w=3700.0,
 )
 
@@ -32,20 +29,11 @@ def _simulate_with_draws_when_present(rng: np.random.Generator, days: int):
     should learn to predict near-zero excess loss when present=False.
     """
 
-    a_idle, b_idle = tank_state_space(
-        TRUE_MODEL.volume_l,
-        TRUE_MODEL.ua_top_w_per_k,
-        TRUE_MODEL.ua_bottom_w_per_k,
-        TRUE_MODEL.ua_mix_idle_w_per_k,
+    # Each sensor cools and heats as the tank's one node does.
+    a_d, b_d = discretize_zoh(
+        *lumped_tank_state_space(TRUE_MODEL.volume_l, TRUE_MODEL.ua_w_per_k),
+        DT_SECONDS,
     )
-    a_active, b_active = tank_state_space(
-        TRUE_MODEL.volume_l,
-        TRUE_MODEL.ua_top_w_per_k,
-        TRUE_MODEL.ua_bottom_w_per_k,
-        TRUE_MODEL.ua_mix_active_w_per_k,
-    )
-    a_d_idle, b_d_idle = discretize_zoh(a_idle, b_idle, DT_SECONDS)
-    a_d_active, b_d_active = discretize_zoh(a_active, b_active, DT_SECONDS)
 
     heating_start_sample = 32  # ~08:00
     heating_duration_samples = 5
@@ -78,9 +66,8 @@ def _simulate_with_draws_when_present(rng: np.random.Generator, days: int):
                 draw_remaining -= 1
 
         states[i] = state
-        u = np.array([T_AMBIENT_C, TRUE_MODEL.q_in_nominal_w if on else 0.0])
-        a_d, b_d = (a_d_active, b_d_active) if on else (a_d_idle, b_d_idle)
-        state = a_d @ state + b_d @ u
+        u = np.array([T_AMBIENT_C, TRUE_MODEL.q_in_nominal_w if on else 0.0, 0.0])
+        state = a_d[0, 0] * state + b_d[0] @ u
 
     noise = rng.normal(0.0, 0.05, size=states.shape)
     measured = states + noise

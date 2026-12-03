@@ -207,11 +207,15 @@ class MPCInput:
     # rest's rooms, where given, decide the rest's share (zone_rest_rooms).
     zone_floor_open: tuple[tuple[float, float], ...] = ()
     # The rest's rooms whose own thermostats open and close their loops in a
-    # heating run: per room, its floor area as a share of the zone's and how
-    # far it lies below its thermostat's setpoint now (K). A room's loops are
-    # open in the steps it would still be below it left alone, the rest's
-    # drift carrying it along. Empty: the rest's share of zone_floor_open.
-    zone_rest_rooms: tuple[tuple[float, float], ...] = ()
+    # heating run: per room, its floor area as a share of the zone's, how far
+    # it lies below its thermostat's setpoint now (K) and how far it rises per
+    # K the rest rises in a run (see BuildingThermalIdentifier.room_run_rise).
+    # A room's loops are open in the steps it is still below its setpoint, the
+    # rest's drift carrying it along - and, in a plan held to its on/off steps,
+    # the rest's rise from that plan's own runs (see
+    # MPCOptimizer._add_space_heating). Empty: the rest's share of
+    # zone_floor_open.
+    zone_rest_rooms: tuple[tuple[float, float, float], ...] = ()
     # The pump's flow (L/min) by open loop area (share of the zone's floor
     # area), ascending, as the runs held them (see
     # BuildingThermalIdentifier.loop_flows; physics.
@@ -347,6 +351,10 @@ class MPCResult:
     # gives at the bias that asks for its least. Empty without a space-heating
     # model.
     space_least_heat_w: tuple[float, ...] = ()
+    # The most heat each step's run can move (W): the compressor's own output
+    # at its outdoor temperature (see BoilerThermalModel.heat_at). Empty
+    # without a space-heating model.
+    space_most_heat_w: tuple[float, ...] = ()
     # The electricity the zone's plan draws per step (W), positive either way:
     # its heat, taken or given, over the COP.
     space_electrical_w: tuple[float, ...] = ()
@@ -355,10 +363,9 @@ class MPCResult:
     # solar scenarios. The rest is own sun.
     electricity_kwh: float = 0.0
     grid_kwh: float = 0.0
-    # The same two per step (kWh), summing to them: a block's share in
-    # proportion to the power each of its steps draws.
+    # The whole draw per step (kWh), summing to electricity_kwh: a block's
+    # share in proportion to the power each of its steps draws.
     electricity_step_kwh: tuple[float, ...] = ()
-    grid_step_kwh: tuple[float, ...] = ()
     # The most the zone ends below its comfort band's minimum where a plan
     # could still change it (K, the zone's slack): more heat than the plan
     # gives would have held it.

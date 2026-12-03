@@ -18,20 +18,8 @@ class TapForecaster:
     (BoilerThermalIdentifier.excess_loss_w) of the past weeks, averaged per
     quarter hour of the day.
 
-    This does NOT predict a validated tap event or volume - no flow meter exists,
-    and the underlying signal is the same unproven "candidate excess heat loss"
-    used during calibration (see boiler.py). It is a forecast of that same
-    residual quantity, useful as an exogenous input for MPC planning, not a claim of
-    validated hot-water usage.
-
-    Further, the target itself is a mix of two effects, not purely tap draws:
-    real data shows the excess-loss flag rate is far more sensitive to the
-    tank's own starting temperature (51.8% hot vs. 19.2% cool) than to presence
-    (39.0% vs. 34.7%) - see BoilerThermalIdentifier.excess_loss_w's docstring
-    for the underlying finding (a temperature-dependent heat-transfer effect
-    the constant-UA model cannot represent). This forecaster therefore predicts
-    "excess loss," a quantity influenced by both tap draws and that modeling
-    gap - not tap draws alone.
+    No flow meter measures the draws: what the tank loses beyond its standing
+    loss stands for them, and anything else it loses at rest counts with them.
     """
 
     # The planning model is linear, so its expected tank temperature follows from
@@ -244,8 +232,8 @@ class TapForecaster:
             raise RuntimeError(
                 "The boiler thermal model must be calibrated (see "
                 "BoilerThermalIdentifier) before the tap forecaster can be "
-                "used, since it reads the draws from that model's own "
-                "excess-heat-loss diagnostic."
+                "used, since it reads the draws from that model's standing "
+                "loss."
             )
 
         prepared = identifier.prepare(df)
@@ -258,9 +246,8 @@ class TapForecaster:
         # seemed to lose 1.1 kWh when they did (real data, 17 Oct 2026 13:30:
         # 4468 W after a run, the sensors 0.25 K down); against the minutes,
         # its quarters correlated 0.76, and its median 0.73.
-        # A real draw during active heating is out of scope (confounded with
-        # Q_in, same as the calibration diagnostics) - treated as a neutral zero
-        # signal here rather than a gap.
+        # A draw while the tank heats cannot be told from the heat going in: a
+        # neutral zero here rather than a gap.
         dt_seconds = prepared["dt_seconds"].to_numpy()[1:]
         began = pd.to_datetime(excess_loss["time"]) - pd.to_timedelta(
             dt_seconds, unit="s"

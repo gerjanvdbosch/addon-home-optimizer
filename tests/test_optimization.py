@@ -1,6 +1,5 @@
 import json
 import math
-import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -11,15 +10,15 @@ import pytest
 
 from app.optimization import Optimization
 from app.state import StateManager
+from domain import ecodan
 from domain.config import BoilerConfig, HeatPumpStates, LegionellaConfig, PricesConfig
 from domain.models import BoilerThermalModel, HeatPumpCOPModel
 from domain.mpc import MPCConfig, MPCInput, MPCResult
-from domain.physics import mains_water_temperature_c
+from domain.physics import mains_water_temperature_c, water_w_per_k
 from domain.sensors import SensorReference
 from domain.state import Plan, SeriesPoint, State, ZoneHabit
 from domain.time import local_day_start, to_local_time
 from features.boiler import BoilerThermalIdentifier
-from features.optimizer import MPCOptimizer
 
 START = datetime(2026, 9, 17, 10, 0, tzinfo=UTC)
 TIMES = [START + timedelta(minutes=15 * i) for i in range(4)]
@@ -406,10 +405,7 @@ def test_the_setpoint_leaves_the_overshoot_the_plan_counts():
 
     model = BoilerThermalModel(
         volume_l=200.0,
-        ua_top_w_per_k=1.0,
-        ua_bottom_w_per_k=1.0,
-        ua_mix_idle_w_per_k=0.1,
-        ua_mix_active_w_per_k=500.0,
+        ua_w_per_k=2.0,
         q_in_nominal_w=6000.0,
         setpoint_overshoot_k=1.7,
     )
@@ -432,10 +428,7 @@ PLAN_TIMES = [NOW + timedelta(minutes=15 * i) for i in range(STEPS)]
 SOLAR_W = [0.0] * 6 + [2000.0] * 4 + [0.0] * 2
 TANK = BoilerThermalModel(
     volume_l=200.0,
-    ua_top_w_per_k=1.0,
-    ua_bottom_w_per_k=1.0,
-    ua_mix_idle_w_per_k=0.1,
-    ua_mix_active_w_per_k=500.0,
+    ua_w_per_k=2.0,
     q_in_nominal_w=6000.0,
     heat_pump_max_tank_temperature_c=55.0,
     max_tank_temperature_c=61.0,
@@ -565,115 +558,6 @@ def test_an_interval_ending_beyond_the_plan_plans_nothing_yet():
 
 def test_one_sensor_at_temperature_does_not_count_as_disinfected():
     assert 60.0 in _targets_with_legionella(1, 61.0, 58.0)
-
-
-# The optimizer and input a four-step plan log is priced by: MPCConfig's flat
-# prices.
-LOG_PLANNER = (
-    MPCOptimizer(TANK, MPCConfig()),
-    replace(DATA, solar_forecast_w=[0.0] * 4, target_temperature_top=(45.0,) * 4),
-)
-
-
-def test_the_plan_log_reports_the_objective_s_own_energy_per_day():
-    """1.00 kWh of which 0.50 from the grid, as the optimizer counted them:
-    the import at the price, the sun at the export it forgoes - per day, and
-    in total."""
-
-    result = MPCResult(
-        schedule=(0, 1, 1, 0),
-        temperatures=TEMPERATURES,
-        electrical_power_w=(0.0, 2000.0, 2000.0, 0.0),
-        heat_w=(0.0,) * 4,
-        objective_value=0.0,
-        termination_condition="optimal",
-        electricity_kwh=1.0,
-        grid_kwh=0.5,
-        electricity_step_kwh=(0.0, 0.5, 0.5, 0.0),
-        grid_step_kwh=(0.0, 0.25, 0.25, 0.0),
-    )
-
-    summary = Optimization.dhw_summary(result, TIMES, *LOG_PLANNER)
-
-    assert "to 48.2 degC: 1.00 kWh, of which sun 0.50 and grid 0.50" in summary
-    assert "(expected), EUR 0.150 | total 1.00 kWh, EUR 0.150" in summary
-
-
-def test_the_plan_log_splits_its_energy_by_day():
-    """A run today and one tomorrow: each day's own electricity and cost."""
-
-    times = [START + timedelta(hours=12 * i) for i in range(4)]
-    result = MPCResult(
-        schedule=(1, 0, 1, 0),
-        temperatures=TEMPERATURES,
-        electrical_power_w=(2000.0, 0.0, 2000.0, 0.0),
-        heat_w=(0.0,) * 4,
-        objective_value=0.0,
-        termination_condition="optimal",
-        electricity_kwh=1.5,
-        grid_kwh=1.0,
-        electricity_step_kwh=(0.5, 0.0, 1.0, 0.0),
-        grid_step_kwh=(0.0, 0.0, 1.0, 0.0),
-    )
-
-    summary = Optimization.dhw_summary(result, times, *LOG_PLANNER)
-
-    assert ": 0.50 kWh, of which sun 0.50 and grid 0.00" in summary
-    assert ": 1.00 kWh, of which sun 0.00 and grid 1.00" in summary
-    assert "| total 1.50 kWh" in summary
-
-
-def test_the_plan_log_counts_only_the_tank_s_electricity():
-    """The plan's electricity is the whole heat pump's: a floor run after the
-    tank's must not be reported as hot water."""
-
-    result = MPCResult(
-        schedule=(0, 1, 0, 0),
-        temperatures=TEMPERATURES,
-        electrical_power_w=(0.0, 2000.0, 0.0, 0.0),
-        heat_w=(0.0,) * 4,
-        objective_value=0.0,
-        termination_condition="optimal",
-        space_schedule=(0, 0, 1, 1),
-        space_electrical_w=(0.0, 0.0, 1000.0, 1000.0),
-        electricity_kwh=1.0,
-        grid_kwh=0.5,
-        electricity_step_kwh=(0.0, 0.5, 0.25, 0.25),
-        grid_step_kwh=(0.0, 0.25, 0.25, 0.0),
-    )
-
-    summary = Optimization.dhw_summary(result, TIMES, *LOG_PLANNER)
-
-    assert ": 0.50 kWh, of which sun 0.25 and grid 0.25" in summary
-    assert "| total 0.50 kWh" in summary
-
-
-def test_explain_logs_the_plan_beside_earlier_finishes(caplog):
-    """A 45 degC target at the end of six hours with sun only in the last
-    hour and a half: the plan heats in it, and each earlier finish is solved and
-    logged beside it."""
-
-    steps = 24
-    data = MPCInput(
-        solar_forecast_w=[0.0] * (steps - 6) + [3000.0] * 6,
-        ambient_temperature=20.0,
-        current_temp_top=40.0,
-        current_temp_bottom=40.0,
-        boiler_on_current=False,
-        target_temperature_top=(10.0,) * (steps - 1) + (45.0,),
-    )
-    times = [NOW + timedelta(minutes=15 * i) for i in range(steps)]
-    optimizer = MPCOptimizer(replace(TANK, setpoint_overshoot_k=1.7), MPCConfig())
-
-    with caplog.at_level("INFO", logger="app.optimization"):
-        Optimization.explain_dhw_plan(optimizer, data, optimizer.solve(data), times)
-
-    for line in ("plan:", "0.5 h earlier:", "1 h earlier:", "2 h earlier:"):
-        assert line in caplog.text
-
-    # Each finishes where the plan does, not an overshoot above it.
-    ends = re.findall(r"to (\d+\.\d) degC", caplog.text)
-    assert float(ends[1]) - float(ends[0]) < 0.5
 
 
 DAY = datetime(2026, 9, 28, tzinfo=UTC)
@@ -904,6 +788,25 @@ def test_a_settled_heating_run_is_set_the_planned_heat_above_its_return():
     )
 
 
+def test_a_heating_setpoint_asks_less_by_the_supplys_overshoot():
+    """The supply runs over a small rise asked (0.6 K at the 2 K base rise,
+    none from 3.3 K): 3.5 kW from 18 L/min is 2.8 K given, 2.3 K asked over
+    a 24.0 degC return - 26.5 degC, where the full rise asked 27.0. A large
+    rise has no overshoot, and the base rise is the least asked."""
+
+    overshoot = (0.6, 3.3)
+
+    def setpoint(heat_w: float, overshoot=ecodan.NO_OVERSHOOT) -> float:
+        return Optimization.zone_supply_c(
+            30.0, heat_w, 24.0, 18.0, None, None, False, overshoot
+        )
+
+    assert setpoint(3500.0) == 27.0
+    assert setpoint(3500.0, overshoot) == 26.5
+    assert setpoint(5000.0, overshoot) == setpoint(5000.0) == 28.0
+    assert setpoint(3200.0, overshoot) == 26.0
+
+
 def test_a_heating_setpoint_never_falls_within_its_run():
     assert (
         Optimization.zone_supply_c(30.0, 4000.0, 25.1, 20.0, None, 29.0, False) == 29.0
@@ -1094,7 +997,7 @@ def test_the_rooms_habit_is_made_once_a_day():
         def dataset(self, config):
             return None
 
-        def room_heat_habit(self, df, now):
+        def room_heat_habit(self, prepared, now):
             made.append(now)
             return pd.DataFrame(
                 {"living": 1.0, "rest": 2.0}, index=range(0, 24 * 60, 15)
@@ -1572,6 +1475,8 @@ def test_the_plans_day_energy_splits_the_heat_pump_and_prices_the_grid():
     assert list(frame["export"]) == pytest.approx([0.0, 0.125, 0.0])
     assert list(frame["dhw"]) == pytest.approx([0.5, 0.0, 0.0])
     assert list(frame["heating"]) == pytest.approx([0.0, 0.25, 0.0])
+    assert list(frame["dhw_heat"]) == pytest.approx([1.5, 0.0, 0.0])
+    assert list(frame["heating_heat"]) == pytest.approx([0.0, 1.0, 0.0])
     assert list(frame["house"]) == pytest.approx([0.075, 0.075, 0.075])
     assert frame["cost"].sum() == pytest.approx(0.325 * 0.2 - 0.125 * 0.08)
     # The parts add up to the grid's cost: the tank's quarter hour draws its
@@ -1601,6 +1506,9 @@ def test_the_measured_day_counts_import_and_export_per_minute():
             "solar": [1000.0] * 15,
             "power": [800.0] * 15,
             "state": ["Verwarmen"] * 15,
+            "supply": [30.0] * 15,
+            "return": [25.0] * 15,
+            "flow": [10.0] * 15,
         }
     )
     frame.loc[7, "grid"] = 0.0
@@ -1623,6 +1531,9 @@ def test_the_measured_day_counts_import_and_export_per_minute():
         heat_pump=SimpleNamespace(
             power=SensorReference(entity_id="power"),
             state=SensorReference(entity_id="state"),
+            supply_temperature=SensorReference(entity_id="supply"),
+            return_temperature=SensorReference(entity_id="return"),
+            flow=SensorReference(entity_id="flow"),
             states=HeatPumpStates(),
         ),
         prices=SimpleNamespace(import_=None, export=None),
@@ -1634,6 +1545,11 @@ def test_the_measured_day_counts_import_and_export_per_minute():
     assert quarters["import"].iloc[0] == pytest.approx(7 * 500.0 / 60000.0)
     assert quarters["export"].iloc[0] == pytest.approx(7 * 500.0 / 60000.0)
     assert quarters["heating"].iloc[0] == pytest.approx(15 * 800.0 / 60000.0)
+    # No boiler calibrated here: the flow as read.
+    assert quarters["heating_heat"].iloc[0] == pytest.approx(
+        15 * water_w_per_k(10.0) * 5.0 / 60000.0
+    )
+    assert quarters["dhw_heat"].iloc[0] == 0.0
     assert quarters["cost"].iloc[0] == pytest.approx(7 * 500.0 / 60000.0 * (0.2 - 0.08))
     parts = [f"{c}_cost" for c in (*Optimization.CONSUMERS, "solar")]
     assert quarters[parts].to_numpy().sum() == pytest.approx(quarters["cost"].iloc[0])
@@ -1645,8 +1561,9 @@ def test_the_day_costs_are_one_table_with_today_measured_and_planned(caplog):
 
     today, tomorrow = START, START + timedelta(days=1)
 
-    def frame(time, cost, heating, **grid):
+    def frame(time, cost, heating, heating_heat=0.0, **grid):
         row = dict.fromkeys(Optimization.DAY_COLUMNS, 0.0) | grid
+        row["heating_heat"] = heating_heat
         costs = {f"{c}_cost": 0.0 for c in ("import", "export", "solar")}
         costs |= {f"{c}_cost": 0.0 for c in Optimization.CONSUMERS}
         return pd.DataFrame(
@@ -1675,10 +1592,10 @@ def test_the_day_costs_are_one_table_with_today_measured_and_planned(caplog):
         ),
     )
     optimization.measured_energy = lambda config, state, now: frame(  # type: ignore[method-assign]
-        today, 0.5, 1.0, **{"import": 1.5, "export": 2.0, "solar": 3.0}
+        today, 0.5, 1.0, 5.0, **{"import": 1.5, "export": 2.0, "solar": 3.0}
     )
     optimization.planned_energy = lambda *args: pd.concat(  # type: ignore[method-assign]
-        [frame(today, 0.25, 0.0), frame(tomorrow, 1.0, 2.0)]
+        [frame(today, 0.25, 0.0), frame(tomorrow, 1.0, 2.0, 9.0)]
     )
 
     with caplog.at_level("INFO", logger="app.optimization"):
@@ -1713,6 +1630,7 @@ def test_the_day_costs_are_one_table_with_today_measured_and_planned(caplog):
     assert state == "1.00"
     assert (attributes["measured_kwh"], attributes["planned_kwh"]) == (1.0, 0.0)
     assert attributes["heating_kwh"] == 1.0
+    assert attributes["heating_heat_kwh"] == 5.0
     state, attributes = sensor("cost", "tomorrow")
     assert state == "1.00"
     assert (attributes["measured_eur"], attributes["planned_eur"]) == (0.0, 1.0)
@@ -1723,6 +1641,12 @@ def test_the_day_costs_are_one_table_with_today_measured_and_planned(caplog):
     assert (attributes["import_kwh"], attributes["export_kwh"]) == (1.5, 2.0)
     assert attributes["solar_kwh"] == 3.0
     assert (attributes["measured_kwh"], attributes["planned_kwh"]) == (-0.5, 0.0)
+    # The COP: heat over the runs' electricity, nothing planned today.
+    state, attributes = sensor("cop", "today")
+    assert state == "5.00"
+    assert (attributes["measured"], attributes["planned"]) == (5.0, None)
+    assert (attributes["heating_cop"], attributes["dhw_cop"]) == (5.0, None)
+    assert sensor("cop", "tomorrow")[0] == "4.50"
 
 
 def test_the_planned_runs_are_listed_by_their_start():
