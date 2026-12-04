@@ -499,6 +499,19 @@ def plan_tank(
         tank.required_c[k] > min(tank.floor_c[k], tank.ambient_c)
         for k in range(num_steps)
     ]
+    # A block heats for its own day's target: past that day's last, the next
+    # is another day's hot water, a block of its own. A run under way past
+    # its target - one the heat pump started, or run on past its target -
+    # rested until the next evening's, the booster to 61 degC tonight and
+    # tomorrow's target missed all the same (replay, 3 Dec 2026).
+    rest_over = [True] * num_steps
+    ahead = False
+
+    for k in range(num_steps - 1, -1, -1):
+        rest_over[k] = targets[k] or not ahead
+        ahead = (ahead or targets[k]) and not (
+            k > 0 and local_day and local_day[k - 1] != local_day[k]
+        )
     handover_eur = [
         tank.weight_switching
         if not cooling and k + 1 < num_steps and zone[k + 1] and not zone[k]
@@ -773,8 +786,9 @@ def plan_tank(
                 rows = np.arange(len(tank_c))
                 taken.append((cost[rows, best], (name, state, best)))
 
-        # A block ends resting, unless its target has come.
-        ended = "off" if targets[k] else "rest"
+        # A block ends resting, unless its target has come or its day has none
+        # left (see rest_over).
+        ended = "off" if rest_over[k] else "rest"
 
         def heat_pump(start, forced):
             take(("heat_pump", start), (("heat_pump", max(forced - 1, 0)), 1))
@@ -854,7 +868,9 @@ def plan_tank(
     if tank.running:
         now = [("heat_pump", max(tank.running_steps - 1, 0))]
         now += [("booster", 0)] if booster_w else []
-        now += [("off" if targets[0] else "rest", 0)] if tank.running_steps == 0 else []
+        now += (
+            [("off" if rest_over[0] else "rest", 0)] if tank.running_steps == 0 else []
+        )
     elif tank.compressor_busy and not cooling and not zone[0]:
         # A heating run under way that stops now: the compressor's pause
         # counts from now (see _build_model's minimum_off_time).
@@ -1945,7 +1961,7 @@ class MPCOptimizer:
         draw per step as it was costed, its grid share expected over the solar
         scenarios."""
 
-        plan = plan_tank(tank)
+        plan = plan_tank(tank, local_day=data.zone_local_day)
         power_w, electricity_kwh, grid_kwh = [], [], []
 
         for k in range(tank.num_steps):

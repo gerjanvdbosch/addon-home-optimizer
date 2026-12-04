@@ -545,6 +545,37 @@ def test_a_run_past_its_minimum_runtime_is_finished_not_split():
     assert not any(around_zone.heat_pump_w[: num_steps - 2])
 
 
+def test_a_run_under_way_with_no_target_left_today_leaves_tomorrows_its_own():
+    """A run under way past its day's last target heats for none: it stops
+    once its minimum runtime has passed, and tomorrow's target, past this
+    evening's draws, gets a block of its own - not the tank heated high
+    tonight for it and drawn down all the same (replay, 3 Dec 2026)."""
+
+    num_steps = len(SOLAR_FORECAST_W)
+    tomorrow = num_steps // 2
+    tank = MPCOptimizer(THERMAL_MODEL, MPCConfig())._tank_setting(
+        _make_input(
+            solar_forecast_w=[0.0] * num_steps,
+            current_temp_top=44.0,
+            current_temp_bottom=44.0,
+            boiler_on_current=True,
+            compressor_elapsed_hours=0.1,
+            target_temperature_top=(10.0,) * (num_steps - 2) + (45.0,) * 2,
+            tap_forecast_w=tuple(
+                8000.0 if tomorrow < k <= tomorrow + 4 else 0.0
+                for k in range(num_steps)
+            ),
+        )
+    )
+    day = tuple(int(k >= tomorrow) for k in range(num_steps))
+
+    plan = plan_tank(tank, local_day=day)
+
+    assert tank.running_steps > 0
+    assert not any(plan.heat_pump_w[tank.running_steps : tomorrow])
+    assert plan.temperatures[-2] >= 45.0 - tank.band_k
+
+
 def test_a_tank_plan_after_another_is_the_plan_made_afresh():
     """plan_tank keeps the values of its last plan past where the zones
     differ: the plan around a zone is the same after any other - also after
