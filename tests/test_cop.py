@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from domain import ecodan
 from domain.config import HeatPumpStates
 from domain.models import HeatPumpCOPModel
 from domain.physics import CP_WATER_J_PER_KG_K, RHO_WATER_KG_PER_L
@@ -81,10 +82,6 @@ def test_calibrate_recovers_known_parameters_and_ignores_other_modes():
     assert model.eta_carnot == pytest.approx(TRUE_ETA_CARNOT, rel=0.1)
     assert model.delta_t_cond == identifier.FIXED_DELTA_T_COND
     assert model.delta_t_evap == pytest.approx(TRUE_DELTA_T_EVAP, rel=0.3)
-    # The synthetic SWW data uses a constant T_supply=50.0 - its own 95th
-    # percentile must be that same value, not (say) HEATING_STATE's T_supply
-    # leaking in from the mode filter being broken.
-    assert model.reference_supply_temperature_c == pytest.approx(50.0)
     # Constant T_supply=50.0 leaves the Q_th slope unidentifiable - both
     # reference values must fall back to one flat, positive Q_th, not the
     # (broken, always-0.0) default.
@@ -491,7 +488,6 @@ def test_validate_flags_delta_t_pinned_at_bound(caplog):
         eta_carnot=identifier.model.eta_carnot,
         delta_t_cond=identifier.model.delta_t_cond,
         delta_t_evap=identifier.MAX_DELTA_T_EVAP,
-        reference_supply_temperature_c=identifier.model.reference_supply_temperature_c,
     )
 
     with caplog.at_level("WARNING", logger="features.cop"):
@@ -609,10 +605,69 @@ def test_cooling_fit_reads_the_heat_taken_from_the_water(tmp_path, monkeypatch):
     assert model.eta_carnot == pytest.approx(TRUE_ETA_CARNOT, rel=1e-6)
     # EER falls as the lift from chilled water to outdoor air grows.
     assert model.cop(20.0, 14.0) > model.cop(34.0, 14.0)
-    # Held to the best EER its runs showed: no more at a lift they never had.
-    assert model.max_cop < model.cop(14.0, 14.0)
-    assert model.clamped_cop(14.0, 14.0) == pytest.approx(model.max_cop)
     assert identifier.validate(df)["rmse"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_cooling_fit_learns_its_held_speed_and_heat_off_the_water(
+    tmp_path, monkeypatch
+):
+    """Cooling draws its heat from the floor's water: the heat per speed is a
+    line in speed and the water's return, and the speed it holds asked its
+    least steps up in warmer air - 26 Hz below 26 degC, 36 above - faster
+    while asked a larger drop. Its least is that speed's heat off the water,
+    with no least drop the controller holds it to."""
+
+    dhw = HeatPumpCOPIdentifier(key="dhw")
+    dhw.model = TRUE_COP_MODEL
+    dhw.save(tmp_path)
+
+    rng = np.random.default_rng(23)
+    line = (300.0, 50.0, 70.0, 2.8)
+    runs, minutes = 40, 95
+    T_outdoor = np.repeat(rng.uniform(20.0, 32.0, size=runs), minutes)
+    T_return = np.repeat(rng.uniform(16.0, 21.0, size=runs), minutes)
+    minute = np.tile(np.arange(minutes), runs)
+    asked_k = np.where(minute < 60, 3.5, ecodan.MIN_RISE_K)
+    speed_hz = np.where(T_outdoor < 26.0, 26.0, 36.0) + np.where(minute < 60, 8.0, 0.0)
+    heat_w = HeatPumpCOPModel.heat_at_speed_w(line, speed_hz, T_return)
+    water_w_per_k = (RHO_WATER_KG_PER_L / 60.0) * CP_WATER_J_PER_KG_K * FLOW_LPM
+    T_supply = T_return - heat_w / water_w_per_k
+    cooling = dataclasses.replace(TRUE_COP_MODEL, cooling=True)
+    start = datetime(2026, 7, 1, tzinfo=timezone.utc)
+    df = pd.DataFrame(
+        {
+            "time": pd.to_datetime(
+                [
+                    start + timedelta(hours=3 * run, minutes=minute)
+                    for run in range(runs)
+                    for minute in range(minutes)
+                ],
+                utc=True,
+            ),
+            "T_outdoor": T_outdoor,
+            "T_supply": T_supply,
+            "T_return": T_return,
+            "flow_lpm": FLOW_LPM,
+            "P_el": heat_w / cooling.cop(T_outdoor, T_supply),
+            "state": HeatPumpStates().cooling,
+            "compressor_frequency": speed_hz,
+            "flow_setpoint": T_return - asked_k,
+        }
+    )
+
+    identifier = HeatPumpCOPIdentifier(key="cooling", models_path=tmp_path)
+    monkeypatch.setattr(
+        identifier, "_start_up", lambda _: (530.0, (0.0, 0.0), 700.0, 0.0, None)
+    )
+    model = identifier.calibrate(df)
+
+    assert model.speed_heat_w == pytest.approx(line, rel=1e-6)
+    assert np.interp(22.0, model.held_speed_outdoor_c, model.held_speed_hz) == 26.0
+    assert np.interp(30.0, model.held_speed_outdoor_c, model.held_speed_hz) == 36.0
+    # At any flow: no least drop.
+    assert ecodan.least_heat_w(model, 30.0, 20.0, 19.0) == pytest.approx(
+        HeatPumpCOPModel.heat_at_speed_w(line, 36.0, 19.0)
+    )
 
 
 def test_heat_input_is_a_line_in_the_outdoor_temperature():
@@ -928,8 +983,8 @@ def test_heating_fit_learns_the_speed_runs_hold_past_their_start_by_outdoor(tmp_
     """The outdoor unit's least speed steps up in colder air: runs come down
     from a start's speed and, asked for the least, hold 26 Hz from 5 degC, 32
     down to -2 and 46 below. Most of a run asks for more, and the speed
-    follows: the least is what the run holds when asked for the least, not its
-    median, and a step in it no line through it. The
+    follows: the least is what the run holds when asked for the least, not
+    what it holds asked for more, and a step in it no line through it. The
     heat per speed is one line in speed and outdoor temperature, so the least
     heat is higher in the cold than the floor's runs' least alone tells."""
 
@@ -939,7 +994,8 @@ def test_heating_fit_learns_the_speed_runs_hold_past_their_start_by_outdoor(tmp_
 
     rng = np.random.default_rng(5)
     line = (600.0, 75.0, -5.0, 2.0)
-    runs, minutes = 48, 95
+    # Enough runs that each degree shows its held speed on more than one.
+    runs, minutes = 96, 95
     outdoor_per_run = rng.uniform(-6.0, 14.0, size=runs)
     T_outdoor = np.repeat(outdoor_per_run, minutes)
     least_hz = np.select([T_outdoor < -2.5, T_outdoor < 4.5], [46.0, 32.0], 26.0)
@@ -951,7 +1007,11 @@ def test_heating_fit_learns_the_speed_runs_hold_past_their_start_by_outdoor(tmp_
     speed_hz = np.where(minute < 20, 58.0, np.where(minute < 75, asked_hz, least_hz))
     q_th_w = HeatPumpCOPModel.heat_at_speed_w(line, speed_hz, T_outdoor)
     T_supply = 26.0
-    water_w_per_k = (RHO_WATER_KG_PER_L / 60.0) * CP_WATER_J_PER_KG_K * FLOW_LPM
+    T_return = T_supply - q_th_w / (
+        (RHO_WATER_KG_PER_L / 60.0) * CP_WATER_J_PER_KG_K * FLOW_LPM
+    )
+    # The rise asked over the return: the base rise in the last 20 minutes.
+    asked_k = np.where(minute < 75, 4.0, ecodan.MIN_RISE_K)
     start = datetime(2026, 1, 1, tzinfo=timezone.utc)
     df = pd.DataFrame(
         {
@@ -965,11 +1025,12 @@ def test_heating_fit_learns_the_speed_runs_hold_past_their_start_by_outdoor(tmp_
             ),
             "T_outdoor": T_outdoor,
             "T_supply": T_supply,
-            "T_return": T_supply - q_th_w / water_w_per_k,
+            "T_return": T_return,
             "flow_lpm": FLOW_LPM,
             "P_el": q_th_w / TRUE_COP_MODEL.cop(T_outdoor, T_supply),
             "state": HEATING_STATE,
             "compressor_frequency": speed_hz,
+            "flow_setpoint": T_return + asked_k,
         }
     )
 
@@ -985,12 +1046,12 @@ def test_heating_fit_learns_the_speed_runs_hold_past_their_start_by_outdoor(tmp_
     for outdoor_c, hz in ((-5.0, 46.0), (0.0, 32.0), (3.0, 32.0), (6.0, 26.0)):
         assert held(outdoor_c) == pytest.approx(hz, abs=0.5)
 
-    assert model.held_heat_w(2.0) == pytest.approx(
+    assert ecodan.least_heat_w(model, 2.0, 0.0) == pytest.approx(
         HeatPumpCOPModel.heat_at_speed_w(line, held(2.0), 2.0)
     )
-    assert model.held_heat_w(2.0) > model.held_heat_w(10.0)
+    assert ecodan.least_heat_w(model, 2.0, 0.0) > ecodan.least_heat_w(model, 10.0, 0.0)
     # The other modes, and a model before it, leave the floor's own least.
-    assert HeatPumpCOPModel(1.0, 5.0, 10.0).held_heat_w(2.0) == 0.0
+    assert ecodan.least_heat_w(HeatPumpCOPModel(1.0, 5.0, 10.0), 2.0, 0.0) == 0.0
 
 
 def test_heating_fit_reads_the_supplys_overshoot_over_the_flow_setpoint():
@@ -1314,8 +1375,8 @@ def test_a_frosting_coil_moves_less_heat_per_turn():
     )
 
     # At 2 degC the coil frosts half the time: a tenth less.
-    assert model.held_heat_w(2.0) == pytest.approx(0.9 * clear_w)
-    assert model.held_heat_w(10.0) == pytest.approx(
+    assert ecodan.least_heat_w(model, 2.0, 0.0) == pytest.approx(0.9 * clear_w)
+    assert ecodan.least_heat_w(model, 10.0, 0.0) == pytest.approx(
         HeatPumpCOPModel.heat_at_speed_w(line, 26.0, 10.0)
     )
 

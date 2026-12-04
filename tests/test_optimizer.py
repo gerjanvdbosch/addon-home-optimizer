@@ -58,13 +58,18 @@ THERMAL_MODEL = BoilerThermalModel(
     q_in_nominal_w=3700.0,
 )
 
+# The least heat a zone run moves (W): the compressor at the speed it holds,
+# the same whatever the speed line's inputs (see ecodan.least_heat_w).
+LEAST_W = 1500.0
 COP_MODEL = HeatPumpCOPModel(
     eta_carnot=0.5,
     delta_t_cond=5.0,
     delta_t_evap=10.0,
-    reference_supply_temperature_c=45.0,
     q_th_at_power_fit_low_w=3000.0,
     q_th_at_power_fit_high_w=5000.0,
+    speed_heat_w=(LEAST_W, 0.0, 0.0, 0.0),
+    held_speed_outdoor_c=(0.0,),
+    held_speed_hz=(30.0,),
 )
 
 # Solar rising to a midday peak then falling, 24 steps of 15 minutes (6 hours).
@@ -770,7 +775,7 @@ def test_electrical_power_matches_the_line_the_objective_was_built_from():
     optimizer = MPCOptimizer(THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL)
     result = optimizer.solve(data)
 
-    alpha, beta = optimizer._power_line_coefficients(5.0, max(target))
+    alpha, beta = optimizer._power_line_coefficients(5.0)
     on_steps = [k for k, on in enumerate(result.schedule) if on]
     assert on_steps
 
@@ -798,15 +803,13 @@ def test_power_line_evaluates_cop_at_the_real_supply_reference_not_margin_shifte
     T_supply, understating COP and so overstating power.
     """
 
-    target = [10.0] * len(SOLAR_FORECAST_W)
-    target[10] = 40.0  # < COP_MODEL.reference_supply_temperature_c (45), so
-    # margin = 45 - 40 = 5 - nonzero, to actually exercise the fix.
+    # A measured plate-exchanger margin, nonzero to actually exercise the fix.
+    optimizer = MPCOptimizer(
+        replace(THERMAL_MODEL, supply_margin_k=5.0), MPCConfig(), cop_model=COP_MODEL
+    )
+    alpha, beta = optimizer._power_line_coefficients(5.0)
 
-    optimizer = MPCOptimizer(THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL)
-    alpha, beta = optimizer._power_line_coefficients(5.0, max(target))
-
-    margin = COP_MODEL.reference_supply_temperature_c - max(target)
-    assert margin > 0.0  # sanity-check the setup
+    margin = 5.0 + optimizer._half_step_rise_k
 
     t_k_high = HeatPumpCOPModel.POWER_FIT_T_HIGH_C - margin
     power_at_high = alpha + beta * t_k_high
@@ -898,7 +901,8 @@ def test_cop_clamped_to_sanity_range_for_implausible_inputs():
 
     target = [10.0] * len(SOLAR_FORECAST_W)
     target[10] = 40.0
-    margin = max(COP_MODEL.reference_supply_temperature_c - max(target), 0.0)
+    # THERMAL_MODEL has no measured supply margin: held at zero.
+    margin = 0.0
 
     # An outdoor forecast this close to POWER_FIT_T_HIGH_C itself (COP is
     # evaluated directly at the real T_supply reference points, no margin -
@@ -918,7 +922,7 @@ def test_cop_clamped_to_sanity_range_for_implausible_inputs():
     optimizer = MPCOptimizer(THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL)
     result = optimizer.solve(data)
 
-    alpha, beta = optimizer._power_line_coefficients(60.0, max(target))
+    alpha, beta = optimizer._power_line_coefficients(60.0)
     on_steps = [k for k, on in enumerate(result.schedule) if on]
     assert on_steps
 
@@ -2142,7 +2146,6 @@ HEATING = FloorCircuitModel(
     supply_at_zero_outdoor_c=28.0,
     supply_per_outdoor_k=-0.4,
     conductance_w_per_k=400.0,
-    min_heat_w=1500.0,
 )
 
 
@@ -2391,7 +2394,7 @@ def test_a_run_the_zone_opens_draws_the_starts_measured_power():
     supply = result.space_supply_c
     # The floor the water delivers against, nothing heated before this run.
     sink_c = supply[first] - heat[first] / HEATING.conductance_w_per_k
-    least_w = HEATING.min_heat_w
+    least_w = LEAST_W
     expected_w = (
         start_w
         + draw(first, heat[first], supply[first])
@@ -2434,7 +2437,7 @@ def test_with_the_bias_steering_a_run_heats_at_its_least_but_into_export():
         floor_circuit_model=HEATING,
         space_cop_model=COP_MODEL,
     )
-    least_w = HEATING.min_heat_w
+    least_w = LEAST_W
 
     def plan(peak_w: float, steered: bool = True):
         sun_w = np.clip((hour - 8.0) / 4.0, 0.0, 1.0) * peak_w
@@ -2451,10 +2454,6 @@ def test_with_the_bias_steering_a_run_heats_at_its_least_but_into_export():
         # The sun's heat is priced at the floor left unheated; the floor the
         # run warms takes a few watts more (1-2%).
         assert not steered or (power[above] <= 1.02 * sun_w[above] + 1.0).all()
-        # And no less: the bias takes the sun's heat, so the plan expects it -
-        # up to the most heat.
-        below_most = above & (heat < HEATING.max_heat_w - 1.0)
-        assert not steered or (power[below_most] >= 0.98 * sun_w[below_most]).all()
 
         return on, heat, above
 
@@ -2537,8 +2536,12 @@ def test_in_the_cold_the_plan_expects_no_sun_the_bias_cannot_ask_for():
         )
         return max(result.space_heat_w)
 
-    assert most_w(-5.0) <= HEATING.min_heat_w + 1.0
-    assert most_w(5.0) > HEATING.min_heat_w + 1000.0
+    # The least at 18 L/min: the base rise, more than the held speed's heat.
+    least_w = ecodan.least_heat_w(COP_MODEL, 0.0, 18.0)
+
+    assert least_w > LEAST_W
+    assert most_w(-5.0) <= least_w + 1.0
+    assert most_w(5.0) > least_w + 1000.0
 
 
 def test_a_steered_runs_sun_heat_does_not_follow_the_baseloads_quarter_hours():
@@ -2663,36 +2666,37 @@ def test_a_steered_run_stays_at_its_least_where_that_leaves_the_band():
     least = optimizer.solve(_cold_day(steps=48, zone_auto_adaptive=True))
 
     assert least.zone_below_band_k > 0.1
-    assert max(least.space_heat_w) <= HEATING.min_heat_w + 1.0
+    assert max(least.space_heat_w) <= LEAST_W + 1.0
 
 
-def test_the_floor_is_planned_no_further_than_its_runs_have_gone():
-    """The zone's heat stays within the most the floor's runs have moved, the
-    range its COP model was fitted in, though the sun's surplus the bias
-    takes would buy more."""
+def test_the_floor_is_planned_no_further_than_the_compressor_gives():
+    """The zone's heat stays within the compressor's own output at each step's
+    outdoor temperature, as its tank runs measure it, though the sun's surplus
+    the bias takes would buy more."""
 
-    def heat(circuit):
+    data = _cold_day(steps=48, solar_forecast_w=[8000.0] * 48, zone_auto_adaptive=True)
+
+    def heat(cop_model):
         return np.asarray(
             MPCOptimizer(
                 THERMAL_MODEL,
                 MPCConfig(),
-                cop_model=COP_MODEL,
+                cop_model=cop_model,
                 building_model=TWO_NODE,
-                floor_circuit_model=circuit,
+                floor_circuit_model=HEATING,
                 space_cop_model=COP_MODEL,
             )
-            .solve(
-                _cold_day(
-                    steps=48, solar_forecast_w=[8000.0] * 48, zone_auto_adaptive=True
-                )
-            )
+            .solve(data)
             .space_heat_w
         )
 
-    capped = replace(HEATING, max_heat_w=2000.0)
+    small = replace(
+        COP_MODEL, q_in_at_zero_outdoor_w=2000.0, q_in_per_outdoor_w_per_k=60.0
+    )
+    most_w = small.heat_input_w(np.asarray(data.outdoor_temperature_forecast))
 
-    assert heat(HEATING).max() > capped.max_heat_w
-    assert heat(capped).max() <= capped.max_heat_w + 1e-6
+    assert (heat(COP_MODEL) > most_w + 1.0).any()
+    assert (heat(small) <= most_w + 1e-6).all()
 
 
 def test_the_plan_chooses_the_heating_supply():
@@ -2707,7 +2711,7 @@ def test_the_plan_chooses_the_heating_supply():
     supply = np.asarray(result.space_supply_c)
 
     assert on.any(), "expected the zone to be heated"
-    assert (heat[on] >= HEATING.min_heat_w - 1e-3).all()
+    assert (heat[on] >= LEAST_W - 1e-3).all()
     assert heat[~on] == pytest.approx(0.0, abs=1e-6)
 
     power = np.asarray(result.space_electrical_w)
@@ -2857,8 +2861,8 @@ def test_a_warm_house_is_not_heated():
         MPCConfig(),
         cop_model=COP_MODEL,
         building_model=building,
-        floor_circuit_model=replace(HEATING, min_heat_w=3000.0, max_heat_w=4700.0),
-        space_cop_model=COP_MODEL,
+        floor_circuit_model=HEATING,
+        space_cop_model=replace(COP_MODEL, speed_heat_w=(3000.0, 0.0, 0.0, 0.0)),
     ).solve(
         _make_input(
             solar_forecast_w=[0.0] * steps,
@@ -2980,20 +2984,6 @@ def test_net_metering_does_not_heat_today_for_a_cloudy_tomorrow():
     assert run_end(net_metering) < run_end(NO_EXPORT) - 0.5
 
 
-def test_a_measured_supply_margin_does_not_depend_on_the_targets():
-    """A 60 degC legionella target in the horizon must not change what a normal
-    run costs: how much hotter the supply runs than the tank is the plate
-    exchanger's property, not the target's."""
-
-    optimizer = MPCOptimizer(
-        replace(THERMAL_MODEL, supply_margin_k=8.0), MPCConfig(), cop_model=COP_MODEL
-    )
-
-    assert optimizer._power_line_coefficients(
-        10.0, 45.0
-    ) == optimizer._power_line_coefficients(10.0, 60.0)
-
-
 def test_the_solver_log_stays_out_of_info(caplog):
     """HiGHS's progress lines are for debugging: at INFO only the plan's own
     lines should show."""
@@ -3058,7 +3048,7 @@ def test_a_runs_first_step_draws_its_measured_power():
             outdoor_temperature_forecast=(5.0,) * len(SOLAR_FORECAST_W),
         )
     )
-    alpha, beta = optimizer._power_line_coefficients(5.0, max(target))
+    alpha, beta = optimizer._power_line_coefficients(5.0)
     first = result.schedule.index(1)
     second_w = (alpha + beta * result.temperatures[first + 1]) * (
         result.heat_w[first + 1] / optimizer._heat_w
@@ -3408,8 +3398,9 @@ COOLING = FloorCircuitModel(
     supply_at_zero_outdoor_c=16.0,
     supply_per_outdoor_k=-0.1,
     conductance_w_per_k=719.0,
-    min_heat_w=3500.0,
 )
+# Cooling's least (W).
+COOLING_LEAST_W = 3500.0
 
 
 def _cool(data):
@@ -3419,7 +3410,9 @@ def _cool(data):
         cop_model=COP_MODEL,
         building_model=TWO_NODE,
         floor_circuit_model=COOLING,
-        space_cop_model=replace(COP_MODEL, cooling=True),
+        space_cop_model=replace(
+            COP_MODEL, cooling=True, speed_heat_w=(COOLING_LEAST_W, 0.0, 0.0, 0.0)
+        ),
     ).solve(data)
 
 
@@ -3433,7 +3426,7 @@ def test_cooling_keeps_the_floor_above_the_dew_point():
 
     assert on.any(), "expected the zone to be cooled"
     assert (heat <= 1e-6).all()
-    assert (-heat[on] >= COOLING.min_heat_w - 1e-3).all()
+    assert (-heat[on] >= COOLING_LEAST_W - 1e-3).all()
     # What it draws is positive, and less than the heat it moves (EER > 1).
     power = np.asarray(result.space_electrical_w)
     assert (power[on] > 0.0).all()
@@ -4076,11 +4069,11 @@ def test_the_least_heat_rises_with_the_speed_runs_hold_in_the_cold():
         )
     )
     on = np.asarray(result.space_schedule, dtype=bool)
-    least_w = least.held_heat_w(0.0)
+    least_w = ecodan.least_heat_w(least, 0.0, 0.0)
 
-    assert least_w > HEATING.min_heat_w
+    assert least_w > LEAST_W
     assert optimizer.least_heat_w(0.0) == least_w
-    assert optimizer.least_heat_w(0.0, cooling=True) == HEATING.min_heat_w
+    assert optimizer.least_heat_w(0.0, cooling=True) == 0.0
     assert on.any(), "expected the zone to be heated"
     assert (np.asarray(result.space_heat_w)[on] >= least_w - 1e-3).all()
 
@@ -4113,11 +4106,13 @@ def test_in_frost_the_least_is_the_controllers_rise_the_coil_needs_more_speed_fo
     rise_w = ecodan.rise_heat_w(ecodan.MIN_RISE_K, 18.0, frosting.supply_overshoot)
 
     # Frosting at 0 degC the held speed moves 0.7 x 3.2 kW = 2.2 kW.
-    assert frosting.held_heat_w(0.0) < rise_w
+    assert ecodan.least_heat_w(frosting, 0.0, 0.0) < rise_w
     assert optimizer.least_heat_w(0.0) == pytest.approx(rise_w)
     # At 10 degC, clear, the held speed moves more than the rise brings.
-    assert frosting.held_heat_w(10.0) > rise_w
-    assert optimizer.least_heat_w(10.0) == pytest.approx(frosting.held_heat_w(10.0))
+    assert ecodan.least_heat_w(frosting, 10.0, 0.0) > rise_w
+    assert optimizer.least_heat_w(10.0) == pytest.approx(
+        ecodan.least_heat_w(frosting, 10.0, 0.0)
+    )
 
 
 def test_the_least_rise_follows_the_flow_through_the_open_loops():
@@ -4160,7 +4155,7 @@ def test_a_run_from_off_moves_what_the_supply_floor_brings_into_a_cold_floor():
         held_speed_outdoor_c=(4.0, 8.0),
         held_speed_hz=(26.0, 26.0),
     )
-    least_w = model.held_heat_w(5.0)
+    least_w = ecodan.least_heat_w(model, 5.0, 0.0)
     # Over a 20 degC floor 800 W more than the least.
     supply_c = 20.2 + (least_w + 800.0) / HEATING.conductance_w_per_k
 
@@ -4216,7 +4211,10 @@ def test_a_start_meets_the_floor_the_plan_has_warmed():
         held_speed_hz=(26.0, 26.0),
     )
     # Over a 20 degC floor 800 W more than the least.
-    supply_c = 20.2 + (model.held_heat_w(5.0) + 800.0) / HEATING.conductance_w_per_k
+    supply_c = (
+        20.2
+        + (ecodan.least_heat_w(model, 5.0, 0.0) + 800.0) / HEATING.conductance_w_per_k
+    )
     optimizer = MPCOptimizer(
         THERMAL_MODEL,
         MPCConfig(),
@@ -4251,7 +4249,8 @@ def test_a_start_meets_the_floor_the_plan_has_warmed():
     # 0.25 K under the floor's least). Over the 20 degC floor 400 W more than
     # the least, for a window that ends within the run.
     frost_supply_c = (
-        20.2 + (model.held_heat_w(5.0) + 400.0) / HEATING.conductance_w_per_k
+        20.2
+        + (ecodan.least_heat_w(model, 5.0, 0.0) + 400.0) / HEATING.conductance_w_per_k
     )
     frosting = MPCOptimizer(
         THERMAL_MODEL,

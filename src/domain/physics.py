@@ -23,6 +23,21 @@ from domain.models import (
 RHO_WATER_KG_PER_L = 1.0
 CP_WATER_J_PER_KG_K = 4186.0
 
+
+def water_j_per_k(volume_l):
+    """The heat capacity of volume_l litres of water (J/K). Scalars or
+    arrays."""
+
+    return RHO_WATER_KG_PER_L * volume_l * CP_WATER_J_PER_KG_K
+
+
+def water_w_per_k(flow_lpm):
+    """The heat water flowing at flow_lpm (L/min) carries per K (W/K):
+    m_dot c_p. Scalars or arrays."""
+
+    return flow_lpm / 60.0 * RHO_WATER_KG_PER_L * CP_WATER_J_PER_KG_K
+
+
 # The climate the mains water follows (deg C): KNMI's 1991-2020 normals for De
 # Bilt, the annual mean and the mean of the coldest (January) and warmest (July)
 # months - the Netherlands' reference station, and within a degree of this
@@ -89,7 +104,7 @@ def tank_state_space(
     position, so both nodes share one capacity C_node.
     """
 
-    c_node = RHO_WATER_KG_PER_L * (volume_l / 2.0) * CP_WATER_J_PER_KG_K
+    c_node = water_j_per_k(volume_l / 2.0)
 
     a = (
         np.array(
@@ -292,7 +307,7 @@ def lumped_tank_state_space(
     UA*(T-T_ambient) - Q_tap.
     """
 
-    c_total = RHO_WATER_KG_PER_L * volume_l * CP_WATER_J_PER_KG_K
+    c_total = water_j_per_k(volume_l)
 
     a = np.array([[-ua_total_w_per_k / c_total]])
     b = np.array([[ua_total_w_per_k / c_total, 1.0 / c_total, -1.0 / c_total]])
@@ -672,13 +687,7 @@ def floor_heat_w(
     precisely why one model covers both modes - no mode flag enters here.
     """
 
-    mass_flow_kg_per_s = RHO_WATER_KG_PER_L * flow_lpm / 60.0
-
-    return (
-        mass_flow_kg_per_s
-        * CP_WATER_J_PER_KG_K
-        * (supply_temperature_c - return_temperature_c)
-    )
+    return water_w_per_k(flow_lpm) * (supply_temperature_c - return_temperature_c)
 
 
 def floor_loops_conductance_w_per_k(pipe_ua_w_per_k, open_fraction, flow_lpm):
@@ -692,9 +701,7 @@ def floor_loops_conductance_w_per_k(pipe_ua_w_per_k, open_fraction, flow_lpm):
     18.0 to 16.0 L/min with 57% of the floor open). No flow, none.
     """
 
-    capacity_w_per_k = (
-        RHO_WATER_KG_PER_L * np.asarray(flow_lpm, dtype=float) / 60.0
-    ) * CP_WATER_J_PER_KG_K
+    capacity_w_per_k = water_w_per_k(np.asarray(flow_lpm, dtype=float))
 
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.where(
@@ -735,7 +742,7 @@ def floor_pipe_conductance_w_per_k(
     supply and the mass, which no conductance explains.
     """
 
-    capacity_w_per_k = RHO_WATER_KG_PER_L * flow_lpm / 60.0 * CP_WATER_J_PER_KG_K
+    capacity_w_per_k = water_w_per_k(flow_lpm)
     remaining = (return_temperature_c - mass_temperature_c) / (
         supply_temperature_c - mass_temperature_c
     )

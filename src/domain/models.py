@@ -483,16 +483,6 @@ class FloorCircuitModel:
     # else to its slabs. Every loop open, at flow_lpm; at another flow or
     # through part of the loops see physics.floor_circuit_conductance_w_per_k.
     conductance_w_per_k: float
-    # The least heat a settled run moves (W, a magnitude): the compressor at
-    # its lowest speed. Asked for less, the heat pump cannot turn down further
-    # and takes the water past its setpoint instead (real cooling data: 3.4-3.6
-    # kW at 22-30 Hz, the water a median 0.5 K colder than set). 0.0 for a
-    # model from before it was identified.
-    min_heat_w: float = 0.0
-    # The most heat a settled run moves (W, a magnitude): the range its runs
-    # show, and the COP model of its mode was fitted in. 0.0 for a model from
-    # before it was identified: the compressor's own output bounds it then.
-    max_heat_w: float = 0.0
     # The pipes' own conductance to the floor (W/K), every loop open: what
     # conductance_w_per_k is at its flow, before the water cools along them.
     # 0.0 for a model from before it was identified.
@@ -526,6 +516,12 @@ class HeatPumpCOPModel:
     # (real data: 0.99), so filtering on the floor silently dropped some of
     # them and let others through - those rows are excluded explicitly
     # instead (see HeatPumpCOPIdentifier.prepare).
+    # Cooling has no ceiling of its own: down to a lift of zero (outdoor at
+    # the supply) the Carnot form with its approaches meets its runs - held
+    # out per day, the power 3% under the measured at a lift below 3 K,
+    # against 3% over when held to the best EER seen (its 95th percentile;
+    # equal over all lifts, real data, 28 days Jun-Aug 2026). Below zero no
+    # run has gone yet: there it rises on to MAX_COP.
     MIN_COP: ClassVar[float] = 1.0
     MAX_COP: ClassVar[float] = 10.0
 
@@ -550,19 +546,6 @@ class HeatPumpCOPModel:
     # Whether this describes cooling: the useful output is then the heat
     # taken from the chilled water, so cop() is the cooling EER.
     cooling: bool = False
-    # The most efficient the heat pump was seen to be (see clamped_cop):
-    # MAX_COP until a fit sets it. Beyond its measured lift the Carnot form
-    # keeps rising while the machine does not - fan, pump and electronics draw
-    # the same however small the lift - so a cooling plan at 1 K of lift was
-    # priced at an EER of 7.6 where the heat pump never showed more than 6.3.
-    max_cop: float = MAX_COP
-    # The 95th percentile of this mode's own observed supply temperature
-    # (see HeatPumpCOPIdentifier.calibrate()) - planning's stand-in for the
-    # heat pump's actual supply temperature, which it has no forecast for
-    # (see MPCOptimizer._power_line_coefficients). Not read by cop() itself
-    # (default 0.0 is harmless there, e.g. for a trial fit's parameter
-    # vector - see HeatPumpCOPIdentifier._predict_cop).
-    reference_supply_temperature_c: float = 0.0
     # Thermal output (W) at POWER_FIT_T_LOW_C/HIGH_C above, from
     # a line fitted to real calorimetric data so that it reproduces measured
     # electrical power (see HeatPumpCOPIdentifier._fit_q_th_line()) - used
@@ -740,10 +723,13 @@ class HeatPumpCOPModel:
     # 0.0 until calibrated, and for the other modes: the fixed approaches.
     approach_heat_w: float = 0.0
     approach_per_heat_k_per_w: float = 0.0
-    # The heat (W) a heating run moves at a compressor speed f (Hz) and
-    # outdoor temperature T (degC): c0 + c1 f + c2 T + c3 f T - a compressor
-    # moves a fixed volume per turn, of a vapour denser in warmer air. Empty
-    # until calibrated, and for the other modes.
+    # The heat (W) a run moves at a compressor speed f (Hz) and the
+    # temperature T (degC) of what its evaporator draws the heat from:
+    # c0 + c1 f + c2 T + c3 f T - a compressor moves a fixed volume per turn,
+    # of a vapour denser the warmer that is. Heating draws it from the outdoor
+    # air, cooling from the floor's water (its return; real cooling data,
+    # Jun-Aug 2026, 26 runs held out in turn: 247 W per run against 294 on
+    # the outdoor temperature). Empty until calibrated, and for DHW.
     speed_heat_w: tuple[float, ...] = ()
     # The share of that heat a frosting coil loses (0-1), in proportion to the
     # share of the time it frosts (frost_share): frost lowers the evaporating
@@ -757,12 +743,12 @@ class HeatPumpCOPModel:
     # low for a clear coil and 8% high for a frosting one. 0.0 without the
     # coil's temperature, and for the other modes.
     frost_heat_loss: float = 0.0
-    # The lowest speed (Hz) heating runs hold once past their start - where
-    # the controller asks for its least - at the outdoor temperatures they
-    # were seen at (degC, rising): the outdoor unit's own least speed, which
-    # steps up in colder air (see HeatPumpCOPIdentifier._held_speed_steps).
-    # Interpolated between the temperatures seen, held beyond them. Empty
-    # until calibrated: the floor's own least (FloorCircuitModel.min_heat_w).
+    # The speed (Hz) runs hold once past their start at their least, at the
+    # outdoor temperatures they were seen at (degC, rising): the outdoor
+    # unit's own, in steps - heating's lowest, stepping up in colder air;
+    # cooling's, which turns down little, stepping up in warmer (see
+    # HeatPumpCOPIdentifier._held_speed_steps). Interpolated between the
+    # temperatures seen, held beyond them. Empty until calibrated.
     held_speed_outdoor_c: tuple[float, ...] = ()
     held_speed_hz: tuple[float, ...] = ()
     # How far (K) the supply a heating run holds sits above the flow setpoint
@@ -786,33 +772,23 @@ class HeatPumpCOPModel:
         return self.supply_overshoot_k, self.supply_overshoot_gone_rise_k
 
     @staticmethod
-    def heat_at_speed_w(speed_heat_w: tuple[float, ...], speed_hz, T_outdoor):
-        """The heat (W) a heating run moves at this compressor speed and
-        outdoor temperature, by the line speed_heat_w. Scalars or arrays."""
+    def heat_at_speed_w(speed_heat_w: tuple[float, ...], speed_hz, T_source):
+        """The heat (W) a run moves at this compressor speed, drawing it from
+        T_source (degC), by the line speed_heat_w. Scalars or arrays."""
 
         c0, c1, c2, c3 = speed_heat_w
 
-        return c0 + c1 * speed_hz + c2 * T_outdoor + c3 * speed_hz * T_outdoor
+        return c0 + c1 * speed_hz + c2 * T_source + c3 * speed_hz * T_source
 
-    def speed_heat_w_at(self, speed_hz, T_outdoor):
-        """The heat (W) a heating run moves at this compressor speed and
-        outdoor temperature, its coil frosting the share of the time it does
-        there (see frost_heat_loss). Scalars or arrays."""
+    def speed_heat_w_at(self, speed_hz, T_outdoor, T_water=None):
+        """The heat (W) a run moves at this compressor speed and outdoor
+        temperature, drawn from the outdoor air heating - its coil frosting
+        the share of the time it does there (see frost_heat_loss) - and from
+        the floor's water at T_water (degC) cooling. Scalars or arrays."""
 
-        return self.heat_at_speed_w(self.speed_heat_w, speed_hz, T_outdoor) * (
-            1.0 - self.frost_heat_loss * self.frost_share(T_outdoor)
-        )
-
-    def held_heat_w(self, T_outdoor: float) -> float:
-        """The heat (W) a heating run moves at the speed it holds at this
-        outdoor temperature (see held_speed_hz); 0.0 until calibrated."""
-
-        if not self.held_speed_hz or not self.speed_heat_w:
-            return 0.0
-
-        speed_hz = np.interp(T_outdoor, self.held_speed_outdoor_c, self.held_speed_hz)
-
-        return float(self.speed_heat_w_at(speed_hz, T_outdoor))
+        return self.heat_at_speed_w(
+            self.speed_heat_w, speed_hz, T_water if self.cooling else T_outdoor
+        ) * (1.0 - self.frost_heat_loss * self.frost_share(T_outdoor))
 
     def start_power_w(self, T_outdoor: float) -> float:
         """The power (W) of a start's first step at this outdoor temperature,
@@ -864,13 +840,13 @@ class HeatPumpCOPModel:
         return self.eta_carnot * T_cond_K / (T_cond_K - T_evap_K)
 
     def clamped_cop(self, T_outdoor, T_supply, heat_w=None):
-        """cop() held inside [MIN_COP, max_cop], so an outdoor/supply
+        """cop() held inside [MIN_COP, MAX_COP], so an outdoor/supply
         combination outside anything the model was fitted on cannot turn into
         an absurd power estimate. Scalars or arrays.
         """
 
         return np.clip(
-            self.cop(T_outdoor, T_supply, heat_w), self.MIN_COP, self.max_cop
+            self.cop(T_outdoor, T_supply, heat_w), self.MIN_COP, self.MAX_COP
         )
 
     def planned_power_at_reference_points(self, T_outdoor):

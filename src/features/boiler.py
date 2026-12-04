@@ -17,13 +17,13 @@ from domain.models import (
 )
 from domain.mpc import MPCConfig
 from domain.physics import (
-    CP_WATER_J_PER_KG_K,
-    RHO_WATER_KG_PER_L,
     lumped_tank_state_space,
     mains_water_temperature_c,
     tank_sensor_temperatures,
     tank_state_space,
     tank_stratification_k,
+    water_j_per_k,
+    water_w_per_k,
 )
 from features.dataset import DatasetBuilder
 from features.identifier import SystemIdentifier
@@ -233,6 +233,18 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
     # assumed physical maximum - see calibrate(), where it is combined with the
     # actual C_node/dt to bound UA_mix_idle and UA_mix_active.
     NEGLIGIBLE_MIXING_RESIDUAL_FRACTION = 1e-6
+
+    @classmethod
+    def _ua_mix_ceiling(cls, volume_l: float, median_dt: float) -> float:
+        """The mixing conductance (W/K) past which the gap between the two
+        half-tank nodes decays to NEGLIGIBLE_MIXING_RESIDUAL_FRACTION within
+        one sampling interval of median_dt (s): exp(-2 UA dt / C_node)."""
+
+        return (
+            water_j_per_k(volume_l / 2.0)
+            / (2.0 * median_dt)
+            * np.log(1.0 / cls.NEGLIGIBLE_MIXING_RESIDUAL_FRACTION)
+        )
 
     # Excludes one-step transitions spanning a data gap much larger than the nominal
     # sampling interval - such a transition mostly tests steady-state convergence, not
@@ -483,11 +495,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             stop = self._stop_interval(df)
             valid = (df["boiler_on"] | stop) & (flow_lpm > self.MIN_FLOW_LPM)
 
-            q_calorimetric_w = (
-                ((RHO_WATER_KG_PER_L / 60.0) * CP_WATER_J_PER_KG_K)
-                * flow_lpm
-                * delta_t_water
-            )
+            q_calorimetric_w = water_w_per_k(flow_lpm) * delta_t_water
             # A run's first minute reads the loop's standing water (~18 l at
             # ~18 l/min) coming back, not the tank: after space heating that is
             # floor water. A run handed over to space heating stops in a minute
@@ -802,10 +810,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
 
         lower_bounds = np.zeros(5)
 
-        c_node = RHO_WATER_KG_PER_L * (self.volume_l / 2.0) * CP_WATER_J_PER_KG_K
-        ua_mix_ceiling = (c_node / (2.0 * median_dt)) * np.log(
-            1.0 / self.NEGLIGIBLE_MIXING_RESIDUAL_FRACTION
-        )
+        ua_mix_ceiling = self._ua_mix_ceiling(self.volume_l, median_dt)
         if calorimetric_q_in_bounds is not None:
             q_in_upper = calorimetric_q_in_bounds[1]
         else:
@@ -1192,7 +1197,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             )
         ).ffill()
         energy_temperature_c = onset_temperature_c + heat_so_far_j / (
-            RHO_WATER_KG_PER_L * self.model.volume_l * CP_WATER_J_PER_KG_K
+            water_j_per_k(self.model.volume_l)
         )
         margin = (
             pd.to_numeric(df["T_supply"], errors="coerce").reset_index(drop=True)
@@ -1543,9 +1548,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             self.model.ua_top_w_per_k * (top - T_ambient)
             + self.model.ua_bottom_w_per_k * (bottom - T_ambient)
         ) * step_s
-        heat_capacity_j_per_k = (
-            RHO_WATER_KG_PER_L * self.model.volume_l * CP_WATER_J_PER_KG_K
-        )
+        heat_capacity_j_per_k = water_j_per_k(self.model.volume_l)
         settled = {i: k for i, _, k in self._run_balance_spans(df)}
         onsets = np.flatnonzero(on & ~np.r_[False, on[:-1]])
         rise_c = heat_c = 0.0
@@ -1654,9 +1657,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             top - ambient
         ) + self.model.ua_bottom_w_per_k * (bottom - ambient)
         net_j = (heat_w.to_numpy() - loss_w) * step_s
-        heat_capacity_j_per_k = (
-            RHO_WATER_KG_PER_L * self.model.volume_l * CP_WATER_J_PER_KG_K
-        )
+        heat_capacity_j_per_k = water_j_per_k(self.model.volume_l)
         starts = []
 
         for i, _, k in self._run_balance_spans(df):
@@ -1968,9 +1969,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             bottom - T_ambient
         )
         net_j = (np.where(on, heat_w, 0.0) - loss_w) * np.r_[np.diff(seconds), 0.0]
-        heat_capacity_j_per_k = (
-            RHO_WATER_KG_PER_L * model.volume_l * CP_WATER_J_PER_KG_K
-        )
+        heat_capacity_j_per_k = water_j_per_k(model.volume_l)
         booster = (
             df["booster_on"].to_numpy(dtype=bool)
             if "booster_on" in df.columns
@@ -2228,10 +2227,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
         # sampling-resolution ceiling (see NEGLIGIBLE_MIXING_RESIDUAL_FRACTION), so
         # landing near it means the fit wanted to go further - a sign the mixing
         # dynamics are not reliably captured by this data, not a genuine finding.
-        c_node = RHO_WATER_KG_PER_L * (self.model.volume_l / 2.0) * CP_WATER_J_PER_KG_K
-        ua_mix_ceiling = (c_node / (2.0 * median_dt)) * np.log(
-            1.0 / self.NEGLIGIBLE_MIXING_RESIDUAL_FRACTION
-        )
+        ua_mix_ceiling = self._ua_mix_ceiling(self.model.volume_l, median_dt)
 
         implausible_mixing = (
             self.model.ua_mix_idle_w_per_k >= 0.9 * ua_mix_ceiling
@@ -2447,9 +2443,7 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
             T_top[1:], T_bottom[1:], T_ambient[1:], stratification[1:]
         )
 
-        heat_capacity_j_per_k = (
-            RHO_WATER_KG_PER_L * self.model.volume_l * CP_WATER_J_PER_KG_K
-        )
+        heat_capacity_j_per_k = water_j_per_k(self.model.volume_l)
         excess_power_w = residual_k * heat_capacity_j_per_k / dt_seconds[1:]
 
         idle_mask = ~boiler_on[:-1]

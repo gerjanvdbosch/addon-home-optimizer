@@ -347,6 +347,10 @@ class MPCResult:
     # gives at the bias that asks for its least. Empty without a space-heating
     # model.
     space_least_heat_w: tuple[float, ...] = ()
+    # The most heat each step's run can move (W): the compressor's own output
+    # at its outdoor temperature (see BoilerThermalModel.heat_at). Empty
+    # without a space-heating model.
+    space_most_heat_w: tuple[float, ...] = ()
     # The electricity the zone's plan draws per step (W), positive either way:
     # its heat, taken or given, over the COP.
     space_electrical_w: tuple[float, ...] = ()

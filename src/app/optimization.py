@@ -16,11 +16,11 @@ from domain.jobs import OptimizeConfig
 from domain.models import BoilerThermalModel, FloorCircuitModel, HeatPumpCOPModel
 from domain.mpc import MPCConfig, MPCInput, MPCResult
 from domain.physics import (
-    CP_WATER_J_PER_KG_K,
-    RHO_WATER_KG_PER_L,
     ground_temperature_c,
     indoor_dew_point_c,
     mains_water_temperature_c,
+    water_j_per_k,
+    water_w_per_k,
     zone_observations,
 )
 from domain.sensors import SensorReference
@@ -392,8 +392,7 @@ class Optimization:
             hot_water_c,
             mains_c,
             lambda since: (
-                tap.drawn_j(draws, since)
-                / (thermal_model.volume_l * RHO_WATER_KG_PER_L * CP_WATER_J_PER_KG_K)
+                tap.drawn_j(draws, since) / water_j_per_k(thermal_model.volume_l)
             ),
             now,
         )
@@ -1946,9 +1945,7 @@ class Optimization:
         it has to be.
         """
 
-        heat_capacity_j_per_k = (
-            thermal_model.volume_l * RHO_WATER_KG_PER_L * CP_WATER_J_PER_KG_K
-        )
+        heat_capacity_j_per_k = water_j_per_k(thermal_model.volume_l)
         start_c = thermal_model.mixed_temperature(
             data.current_temp_top,
             data.current_temp_bottom,
@@ -2513,16 +2510,24 @@ class Optimization:
         minimum_c: float | None,
         previous_c: float | None,
         cooling: bool,
+        overshoot: tuple[float, float] = ecodan.NO_OVERSHOOT,
     ) -> float:
         """The supply setpoint for a run under way (deg C), to the heat pump's
         half degree: heat_w the planned heat into the floor, negative while
         cooling.
 
-        From the water the floor sends back, return + Q / (m_dot c_p): the
-        supply that brings the planned heat into it, set on what the floor
-        does rather than on the plan's estimate of a mass no sensor measures
-        (0.5-1 K off, enough to put the heat pump under its least heat or a
-        cooling supply under the dew point). The plan's own supply without a
+        From the water the floor sends back, return + the rise to ask for the
+        planned heat: Q / (m_dot c_p) less the supply's overshoot over the
+        setpoint at that rise (overshoot, see domain.ecodan.asked_rise_k) - the
+        controller holds the supply above a small rise asked, so asked the
+        full rise a run moved that much more heat than planned (real data, 61
+        runs 25 Sep-4 Dec 2026, the overshoot fitted on the days before each:
+        the heat of the full rise 13.8% under the measured, 21% at 2-2.5 K
+        asked, and with the overshoot 0.2%; per run 15.6% off against 6.1%).
+        Set on what
+        the floor does rather than on the plan's estimate of a mass no sensor
+        measures (0.5-1 K off, enough to put the heat pump under its least
+        heat or a cooling supply under the dew point). The plan's own supply without a
         return to go on - a run's first quarter hour, while the loop still
         holds the still water it stood with. Never above an earlier setpoint of
         the same cooling run, nor below one of the same heating run: set past
@@ -2535,8 +2540,7 @@ class Optimization:
         setpoint_c = planned_c
 
         if return_c is not None and flow_lpm:
-            water_w_per_k = flow_lpm / 60.0 * RHO_WATER_KG_PER_L * CP_WATER_J_PER_KG_K
-            setpoint_c = return_c + heat_w / water_w_per_k
+            setpoint_c = return_c + ecodan.asked_rise_k(heat_w, flow_lpm, overshoot)
 
         if previous_c is not None:
             setpoint_c = (min if cooling else max)(setpoint_c, previous_c)
@@ -2759,7 +2763,7 @@ class Optimization:
         if settled and min_supply_c and measured.return_temperature:
             least_heat_w = max(
                 least_heat_w,
-                ecodan.water_w_per_k(flow_lpm)
+                water_w_per_k(flow_lpm)
                 * (min_supply_c - measured.return_temperature[-1].value),
             )
 
@@ -2810,10 +2814,9 @@ class Optimization:
         if surplus is None or not cop:
             sun_w, why = 0.0, "no surplus reading"
         else:
-            # At most the heat the floor's runs have moved, as the plan's
-            # (see MPCOptimizer): the range the COP is known in. Asked for
-            # more, the controller's curve gives up to ~8 kW at a supply
-            # whose lower COP draws past the surplus.
+            # At most the compressor's own output, as the plan's (see
+            # MPCOptimizer): asked for more, the controller's curve gives up to
+            # ~8 kW at a supply whose lower COP draws past the surplus.
             best_w, worst_w = surplus
             note = f"surplus best {best_w:.0f} W, worst {worst_w:.0f} W"
 
@@ -2838,15 +2841,10 @@ class Optimization:
         # asks for no less than the least.
         bias = max(bias_k(sun_w), least_k)
 
-        # At the least bias the controller gives the base rise, or the
-        # compressor's lowest speed or its supply floor where that is more
-        # (see ecodan.setpoint_bias_k).
+        # At the least bias the heat pump gives its least (see
+        # ecodan.least_heat_w).
         if bias == least_k:
-            given_w = max(
-                ecodan.rise_heat_w(ecodan.MIN_RISE_K, flow_lpm, overshoot),
-                least_heat_w,
-            )
-            asked = f"minimum (~{kw(given_w)})"
+            asked = f"minimum (~{kw(least_heat_w)})"
         else:
             asked = f"sun {kw(sun_w)}"
 
@@ -3011,7 +3009,9 @@ class Optimization:
                             if result.space_least_heat_w
                             else 0.0,
                             floor_circuit.min_supply_c,
-                            floor_circuit.max_heat_w or math.inf,
+                            result.space_most_heat_w[k]
+                            if result.space_most_heat_w
+                            else math.inf,
                         )
                         if floor_circuit is not None
                         else (0.0, 0.0, math.inf)
@@ -3052,6 +3052,11 @@ class Optimization:
                         else None
                     ),
                     cooling=data.zone_cooling,
+                    overshoot=(
+                        space_cop.supply_overshoot
+                        if space_cop is not None
+                        else ecodan.NO_OVERSHOOT
+                    ),
                 )
                 setpoint = str(published)
 
@@ -3250,7 +3255,7 @@ class Optimization:
         temperature assumed, and the tank's own water leaves at a temperature
         that falls as it empties."""
 
-        heat_capacity_j_per_k = RHO_WATER_KG_PER_L * volume_l * CP_WATER_J_PER_KG_K
+        heat_capacity_j_per_k = water_j_per_k(volume_l)
         above_mains_k = max(tank_c - mains_c, 0.0)
         soc = (
             round(min(100.0 * above_mains_k / (setpoint_c - mains_c), 100.0), 1)

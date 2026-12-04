@@ -13,7 +13,7 @@ from domain.config import Config, HeatPumpStates
 from domain.dataset import DatasetDefinition
 from domain.models import HeatPumpCOPModel
 from domain.mpc import MPCConfig
-from domain.physics import CP_WATER_J_PER_KG_K, RHO_WATER_KG_PER_L
+from domain.physics import water_w_per_k
 from features.boiler import (
     BoilerThermalIdentifier,
     booster_active,
@@ -166,8 +166,6 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
     # out from 15 minutes on, it settles at 12-14 K whether the cut is at 15,
     # 20 or 25 minutes.
     STARTUP = pd.Timedelta(minutes=15)
-    # See calibrate(): the most efficient readings a cooling fit is held to.
-    MAX_COP_QUANTILE = 0.95
 
     def __init__(
         self,
@@ -325,12 +323,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         # in W, not kW - comparing them against a Q_th computed in kW had
         # made COP_measured come out ~1000x too small, never clearing MIN_COP
         # and discarding every real measurement.
-        df["Q_th"] = (
-            (RHO_WATER_KG_PER_L / 60.0)
-            * CP_WATER_J_PER_KG_K
-            * df["flow_lpm"]
-            * df["delta_t_water"]
-        )
+        df["Q_th"] = water_w_per_k(df["flow_lpm"]) * df["delta_t_water"]
 
         df["COP_measured"] = df["Q_th"] / df["P_el"]
 
@@ -391,8 +384,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         # q_in_nominal_w, at its own two reference points. Kept permanently
         # (not a one-off diagnostic) so future calibrations keep surfacing
         # whether this still holds.
-        # Median, not mean, for the same reason reference_supply_temperature_c
-        # uses a percentile rather than the max: several bins show a std
+        # Median, not mean: several bins show a std
         # comparable to a third of their own mean (real transients, and -
         # until HeatPumpConfig.booster has enough history - residual
         # booster-heater contamination), so a mean is more outlier-sensitive
@@ -429,9 +421,6 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         # is just a not-yet-final model, so this avoids duplicating the
         # physics in two places. HeatPumpCOPModel.cop()'s plain arithmetic
         # works unchanged on the numpy arrays passed in here.
-        # reference_supply_temperature_c is planning-only metadata that
-        # cop() never reads - irrelevant to a trial fit, so left at its
-        # default here.
         trial_model = HeatPumpCOPModel(
             eta_carnot=eta_carnot,
             delta_t_cond=delta_t_cond,
@@ -586,11 +575,11 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         approach_per_heat_k_per_w = 0.0
         speed_heat_w, frost_heat_loss = (
             self._fit_speed_heat(df, frosted, defrosts.thaws)
-            if self.key == "heating"
+            if self.key != "dhw"
             else ((), 0.0)
         )
         held_outdoor_c, held_hz = (
-            self._held_speed_steps(df) if speed_heat_w else ((), ())
+            self._held_speed_steps(df, defrosts.thaws) if speed_heat_w else ((), ())
         )
         overshoot_k, overshoot_gone_rise_k = (
             self._supply_overshoot(df) if self.key == "heating" else (0.0, 0.0)
@@ -603,7 +592,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         # the growth went with it: the plan's power 6% high at 26-30 Hz and
         # 14% low from 48 Hz, against 1% and 8% with it (3.4 K/kW; 3.2-3.3
         # on the readings above 3 or 6 degC alone, so not the cold's).
-        if speed_heat_w and approach_heat_w:
+        if speed_heat_w and approach_heat_w and not self.cooling:
             part_load = self._fit_part_load(
                 clear_df, delta_t_evap, approach_heat_w, speed_heat_w
             )
@@ -629,27 +618,16 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         if held_hz:
             logger.info(
                 "Heat pump COP calibration (%s): heat %.0f %+.1f*f %+.1f*T "
-                "%+.2f*f*T W at f Hz, T degC outdoor with the coil clear, %.0f%% "
-                "less frosting; runs hold %s Hz at %s degC outdoor",
+                "%+.2f*f*T W at f Hz, T degC drawn from (%s), %.0f%% less "
+                "frosting; runs hold %s Hz at %s degC outdoor",
                 self.mode,
                 *speed_heat_w,
+                "the floor's return" if self.cooling else "outdoor, coil clear",
                 frost_heat_loss * 100.0,
                 np.round(held_hz, 1).tolist(),
                 np.round(held_outdoor_c, 1).tolist(),
             )
 
-        # Planning (MPCOptimizer) needs a stand-in for the heat pump's actual
-        # supply temperature - a quantity it has no forecast for - to
-        # evaluate this model's COP. The boiler's own configured target
-        # temperature is not that stand-in: T_supply must run hotter than
-        # the tank it is charging for heat to keep flowing in, confirmed on
-        # real data reaching a mean of ~50 degC late in a cycle against a
-        # configured 45 degC target. The 95th percentile (not the max, to
-        # limit sensitivity to a single noisy outlier reading) of this
-        # mode's own observed T_supply is the direct, measured answer to
-        # "how hot does this specific installation's heat pump actually run
-        # a full SWW cycle", without inventing an unmeasured tank-to-supply
-        # approach parameter.
         self.model = HeatPumpCOPModel(
             eta_carnot=eta_carnot,
             delta_t_cond=self.FIXED_DELTA_T_COND,
@@ -684,16 +662,6 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         self.model.frost_approach_k = self._fit_frost_approach(
             df, self.model, defrosts.thaws, frosted
         )
-
-        # Cooling is planned down to a lift of a kelvin or two - water just
-        # below a warm floor on a mild evening - far below what its runs cover
-        # (real data: 5-30 K), and the Carnot form rises steeply there. Held
-        # to the best the runs showed; a quantile, so one noisy reading does
-        # not set it. A fixed auxiliary draw would describe the flattening,
-        # but three days of runs could not separate it from eta_carnot
-        # (fitted per held-out day: 350-660 W, and an eta above 1).
-        if self.cooling:
-            self.model.max_cop = float(np.quantile(COP_measured, self.MAX_COP_QUANTILE))
 
         # The reference supply and the Q_th line are what DHW planning costs a
         # tank charge with, at 30-60 degC supply. Space heating is costed at
@@ -741,7 +709,6 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         if self.key != "dhw":
             return self.model
 
-        self.model.reference_supply_temperature_c = float(df["T_supply"].quantile(0.95))
         speed = self._run_speed(df)
 
         if speed is not None:
@@ -781,11 +748,9 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         )
 
         logger.info(
-            "Heat pump COP calibration (%s): reference_supply_temperature_c="
-            "%.2f degC, Q_th at %.0f/%.0f degC supply and 0 degC outdoor = "
-            "%.1f/%.1f W, %+.1f W per K outdoor",
+            "Heat pump COP calibration (%s): Q_th at %.0f/%.0f degC supply and "
+            "0 degC outdoor = %.1f/%.1f W, %+.1f W per K outdoor",
             self.mode,
-            self.model.reference_supply_temperature_c,
             HeatPumpCOPModel.POWER_FIT_T_LOW_C,
             HeatPumpCOPModel.POWER_FIT_T_HIGH_C,
             self.model.q_th_at_power_fit_low_w,
@@ -822,7 +787,12 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         data: ~5 kW either way), so its approach is taken to be the same. On
         three days of real cooling runs, a free approach ran to 35 K with
         eta_carnot at 0.79 for an RMSE of 0.52 against 0.57 at the DHW
-        approach: chasing a bound, not converging.
+        approach: chasing a bound, not converging. On 28 days it settled at
+        29 K with eta_carnot at 0.89, far past both the coil's measured 4-12 K
+        above the outdoor air and what a compressor reaches; a fixed auxiliary
+        draw beside the Carnot term put eta_carnot on its bound (283 W), and
+        the coil's own temperature in place of the outdoor air explained the
+        EER no better (held out per day, real data, Jun-Aug 2026).
 
         An approach on its bound is not identified either, however small its
         standard error: that error describes the curvature at the bound, not an
@@ -871,10 +841,37 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
     # Sep-Nov 2026: 42-46 Hz over their second and third quarter hour, 35-38
     # Hz after). prepare() already leaves out the first STARTUP of it.
     HELD_SPEED_SETTLE = pd.Timedelta(minutes=45)
-    # The share of the settled readings at an outdoor temperature below the
-    # speed taken as the least there: not the minimum, as a single reading
-    # caught on the way out of a defrost or a stop is not a speed held.
-    HELD_SPEED_QUANTILE = 0.10
+    # The runs a degree's held speed is shown by before it is the unit's: one
+    # run's is its own day's - after the first frost days (23-24 Nov 2026) one
+    # or two runs a degree put 46-50 Hz at -3 to 0 degC, where the unit then
+    # held 32: the plan's power at the least 15% high held out over the next
+    # ten days, against 1% low with these (16 runs, -37 +- 19 W per run
+    # against the tenth of every settled speed). Where none is shown the next shown
+    # degree's step holds, and with none at all the compressor term is held
+    # at zero (see domain.ecodan.least_heat_w).
+    MIN_HELD_SPEED_RUNS = 2
+
+    @classmethod
+    def _runs(cls, df: pd.DataFrame) -> pd.Series:
+        """Per reading, the number of the run it belongs to: a new one after
+        every gap longer than RUN_GAP."""
+
+        return (df["time"].diff() > cls.RUN_GAP).cumsum()
+
+    @staticmethod
+    def _outside(
+        df: pd.DataFrame, thaws: tuple[tuple[pd.Timestamp, pd.Timestamp], ...]
+    ) -> np.ndarray:
+        """Per reading, whether it lies outside every defrost and its recovery
+        (thaws, see _defrost)."""
+
+        times = pd.to_datetime(df["time"])
+        outside = np.ones(len(df), dtype=bool)
+
+        for start, end in thaws:
+            outside &= ~((times >= start) & (times <= end)).to_numpy()
+
+        return outside
 
     @staticmethod
     def _running(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
@@ -888,14 +885,27 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
 
         return df.loc[running], speed.loc[running]
 
+    def _settled_running(
+        self, df: pd.DataFrame
+    ) -> tuple[pd.DataFrame, pd.Series, pd.Series, pd.Series]:
+        """The readings with the compressor running, their speed (Hz), the run
+        each belongs to, and whether it lies past HELD_SPEED_SETTLE into its
+        mode - prepare() already left out the first STARTUP of it."""
+
+        df, speed = self._running(df)
+        run = self._runs(df)
+        since = df["time"] - df["time"].groupby(run).transform("first")
+
+        return df, speed, run, since + self.STARTUP >= self.HELD_SPEED_SETTLE
+
     def _fit_speed_heat(
         self,
         df: pd.DataFrame,
         frosted: np.ndarray,
         thaws: tuple[tuple[pd.Timestamp, pd.Timestamp], ...] = (),
     ) -> tuple[tuple[float, ...], float]:
-        """The heat a heating run moves per compressor speed with its coil
-        clear, and the share of it a frosting coil loses (see
+        """The heat a run moves per compressor speed - heating with its coil
+        clear - and the share of it a frosting coil loses (see
         HeatPumpCOPModel.speed_heat_w and frost_heat_loss): the line by least
         squares on the readings with the compressor running and the coil
         clear (frosted, per reading, see _frosted), the share by least squares
@@ -906,16 +916,10 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         the readings do not show the line, 0.0 for the share where too few
         frost."""
 
-        times = pd.to_datetime(df["time"])
-        outside = np.ones(len(df), dtype=bool)
-
-        for start, end in thaws:
-            outside &= ~((times >= start) & (times <= end)).to_numpy()
-
-        df = df.assign(frosted=frosted)[outside]
+        df = df.assign(frosted=frosted)[self._outside(df, thaws)]
         df, speed = self._running(df)
         frosted = df["frosted"].to_numpy(dtype=bool)
-        T_outdoor = df["T_outdoor"].to_numpy(dtype=float)
+        T_source = df["T_return" if self.cooling else "T_outdoor"].to_numpy(dtype=float)
         speed = speed.to_numpy(dtype=float)
         heat_w = df["Q_th"].to_numpy(dtype=float)
 
@@ -924,9 +928,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         ].std() < self.MIN_SPEED_HEAT_STD_HZ:
             return (), 0.0
 
-        design = np.column_stack(
-            [np.ones(len(df)), speed, T_outdoor, speed * T_outdoor]
-        )
+        design = np.column_stack([np.ones(len(df)), speed, T_source, speed * T_source])
         line = np.linalg.lstsq(design[~frosted], heat_w[~frosted], rcond=None)[0]
 
         if frosted.sum() < self.MIN_SPEED_HEAT_READINGS:
@@ -938,12 +940,35 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         return tuple(float(c) for c in line), min(max(1.0 - kept, 0.0), 1.0)
 
     def _held_speed_steps(
-        self, df: pd.DataFrame
+        self,
+        df: pd.DataFrame,
+        thaws: tuple[tuple[pd.Timestamp, pd.Timestamp], ...] = (),
     ) -> tuple[tuple[float, ...], tuple[float, ...]]:
-        """(outdoor temperatures degC, the least speed Hz runs hold there), see
-        HeatPumpCOPModel.held_speed_hz: at each whole degree a low quantile of
-        the speeds read from HELD_SPEED_SETTLE on, as steps never rising with
-        the outdoor temperature - the unit turns down less in colder air.
+        """(outdoor temperatures degC, the speed Hz runs hold there), see
+        HeatPumpCOPModel.held_speed_hz: at each whole degree the lowest speed
+        read from HELD_SPEED_SETTLE on, outside each defrost and its recovery
+        (thaws, see _defrost), with the controller asking its least - the
+        flow setpoint no more than the base rise (domain.ecodan.MIN_RISE_K)
+        past the return, above it heating, below it cooling - as steps:
+        heating's never rising with the outdoor temperature, the unit turning
+        down less in colder air; cooling's never falling, in warmer. Only the
+        degrees MIN_HELD_SPEED_RUNS show. ((), ()) without the flow setpoint
+        or such degrees.
+
+        One calculation for both modes, the compressor's own least, the rest
+        of the least being the formula's (domain.ecodan.least_heat_w): where
+        the base rise takes the compressor faster on more flow, its term has
+        it. Readings below it are all in a thaw (real data, 10 Nov-3 Dec
+        2026: 20-24 Hz at -3 to 0 degC, where it held 32). Held out from 24
+        Nov 2026 (16 runs) the plan's power at the least came out as with the
+        tenth of every settled speed (+15 +- 14 W per run); speeds fitted
+        through the heat took up the rise's error with them (31 Hz at 5-6
+        degC where the unit held 26: +30 +- 9 W), the median the rise's own
+        speeds (+41 +- 13 W). Cooling, asked its least on one run (25 Jun
+        2026), held 26 Hz - one run, so not yet shown: the water colder than
+        its setpoint is no least,
+        the setpoint asking 3-4 K below the return there and the unit
+        holding 32-36 Hz to give it, the supply past it as heating's is.
 
         Steps, as the unit's own least speeds are: at the unit's sensor, a run
         asked for its least sat at 46 Hz from -3 degC down, 32 from -2 to 4,
@@ -952,22 +977,36 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         pulled its cold end up: 30.6 Hz at 6 degC, where the unit held 26 (30
         Nov 2026: the plan 12% over the heat and 25% over the power), and 36
         Hz at -4, where it held 46. Against the forecast, which strays a
-        degree from the sensor, the steps come out softened by themselves."""
+        degree from the sensor, the steps come out softened by themselves -
+        and no better against the unit's own sensor, smooth steps fitted on
+        every reading included (4 Dec 2026)."""
 
-        df, speed = self._running(df)
-        run = (df["time"].diff() > self.RUN_GAP).cumsum()
-        since = df["time"] - df["time"].groupby(run).transform("first")
-        settled = since + self.STARTUP >= self.HELD_SPEED_SETTLE
-
-        if not settled.any():
+        if "flow_setpoint" not in df:
             return (), ()
 
-        by_outdoor = speed[settled].groupby(df["T_outdoor"][settled].round())
+        df, speed, run, settled = self._settled_running(df)
+        asked_k = pd.to_numeric(df["flow_setpoint"], errors="coerce") - df["T_return"]
+        at_least = (-asked_k if self.cooling else asked_k) <= ecodan.MIN_RISE_K
+        rows = settled & at_least & self._outside(df, thaws)
 
-        held_hz = by_outdoor.quantile(self.HELD_SPEED_QUANTILE)
+        if not rows.any():
+            return (), ()
 
-        return self._falling_steps(
-            held_hz.index.to_series(), held_hz, by_outdoor.size()
+        by_outdoor = pd.DataFrame({"speed": speed, "run": run})[rows].groupby(
+            df["T_outdoor"][rows].round()
+        )
+        shown = by_outdoor["run"].nunique() >= self.MIN_HELD_SPEED_RUNS
+
+        if not shown.any():
+            return (), ()
+
+        held_hz = by_outdoor["speed"].min()[shown]
+
+        return self._steps(
+            held_hz.index.to_series(),
+            held_hz,
+            by_outdoor.size()[shown],
+            self.cooling,
         )
 
     # The least readings the supply's overshoot is fitted on.
@@ -986,14 +1025,10 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         if "flow_setpoint" not in df:
             return 0.0, 0.0
 
-        df, _ = self._running(df)
-        run = (df["time"].diff() > self.RUN_GAP).cumsum()
-        since = df["time"] - df["time"].groupby(run).transform("first")
+        df, _, _, settled = self._settled_running(df)
         flow_setpoint_c = pd.to_numeric(df["flow_setpoint"], errors="coerce")
         asked_k = flow_setpoint_c - df["T_return"]
-        rows = (since + self.STARTUP >= self.HELD_SPEED_SETTLE) & (
-            asked_k > ecodan.MIN_RISE_K
-        )
+        rows = settled & (asked_k > ecodan.MIN_RISE_K)
 
         if rows.sum() < self.MIN_OVERSHOOT_READINGS:
             return 0.0, 0.0
@@ -1130,7 +1165,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         if frequency.notna().sum() < 2:
             return None
 
-        run = (df["time"].diff() > self.RUN_GAP).cumsum()
+        run = self._runs(df)
 
         return frequency.groupby(run).transform("max")
 
@@ -1149,7 +1184,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         wrong step and the fit averages it with its neighbours - the speed to
         expect at that forecast."""
 
-        run = (df["time"].diff() > self.RUN_GAP).cumsum()
+        run = self._runs(df)
         runs = (
             pd.DataFrame({"outdoor_c": df["T_outdoor"], "speed": speed})
             .groupby(run)
@@ -1157,21 +1192,25 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             .dropna()
             .sort_values("outdoor_c")
         )
-        return self._falling_steps(runs["outdoor_c"], runs["speed"])
+        return self._steps(runs["outdoor_c"], runs["speed"])
 
     @staticmethod
-    def _falling_steps(
-        outdoor_c: pd.Series, values: pd.Series, weights: pd.Series | None = None
+    def _steps(
+        outdoor_c: pd.Series,
+        values: pd.Series,
+        weights: pd.Series | None = None,
+        rising: bool = False,
     ) -> tuple[tuple[float, ...], tuple[float, ...]]:
         """(outdoor temperatures degC, values): the steps that fit the values,
         in rising outdoor temperature, best by (weighted) least squares while
-        never rising with it - each step's coldest and warmest point, so a
-        value is held across a step and interpolated between two."""
+        never rising with it - or, rising, never falling - each step's
+        coldest and warmest point, so a value is held across a step and
+        interpolated between two."""
 
         held = isotonic_regression(
             values.to_numpy(dtype=float),
             weights=None if weights is None else weights.to_numpy(dtype=float),
-            increasing=False,
+            increasing=rising,
         ).x
         ends = np.r_[True, np.diff(held) != 0.0]
         ends |= np.r_[ends[1:], True]
@@ -1296,18 +1335,13 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         in_mode = running.copy()
         running = running & np.isin(run_id, run_id[cold])
         booster = booster_active(df, self.mode).to_numpy(dtype=bool)
-        heat_w = (
-            (RHO_WATER_KG_PER_L / 60.0)
-            * CP_WATER_J_PER_KG_K
-            * df["flow_lpm"]
+        heat_w = water_w_per_k(df["flow_lpm"]) * (
+            (-1.0 if self.cooling else 1.0)
             * (
-                (-1.0 if self.cooling else 1.0)
-                * (
-                    pd.to_numeric(df["T_supply"], errors="coerce")
-                    - pd.to_numeric(df["T_return"], errors="coerce")
-                )
-            ).clip(lower=0.0)
-        )
+                pd.to_numeric(df["T_supply"], errors="coerce")
+                - pd.to_numeric(df["T_return"], errors="coerce")
+            )
+        ).clip(lower=0.0)
         boiler = BoilerThermalIdentifier()
         ramp_frame = pd.DataFrame(
             {
@@ -1452,7 +1486,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
 
         at_c, power = np.array(sorted(starts)).T
 
-        return self._falling_steps(pd.Series(at_c), pd.Series(power))
+        return self._steps(pd.Series(at_c), pd.Series(power))
 
     def _minute_readings(self, df: pd.DataFrame) -> pd.DataFrame:
         """The readings as loaded, in time order, one per time: the rates
@@ -1545,9 +1579,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             return none
 
         heat_w = (
-            (RHO_WATER_KG_PER_L / 60.0)
-            * CP_WATER_J_PER_KG_K
-            * df["flow_lpm"].to_numpy(dtype=float)
+            water_w_per_k(df["flow_lpm"].to_numpy(dtype=float))
             * (
                 pd.to_numeric(df["T_supply"], errors="coerce")
                 - pd.to_numeric(df["T_return"], errors="coerce")
@@ -1624,7 +1656,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
                     .groupby("outdoor_c")["frosted"]
                     .agg(["mean", "size"])
                 )
-                shares_by_mode[mode] = self._falling_steps(
+                shares_by_mode[mode] = self._steps(
                     by_outdoor.index.to_series(),
                     by_outdoor["mean"],
                     by_outdoor["size"],
@@ -1701,11 +1733,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         if self.cooling or not model.defrost_max_rate_per_h:
             return 0.0
 
-        times = pd.to_datetime(df["time"])
-        clear = np.ones(len(df), dtype=bool)
-
-        for start, end in thaws:
-            clear &= ~((times >= start) & (times <= end)).to_numpy()
+        clear = self._outside(df, thaws)
 
         if frosted.any():
             clear &= frosted
@@ -2001,7 +2029,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             power_bias_w = float(np.mean(error_w))
             power_mae_w = float(np.mean(np.abs(error_w)))
 
-            runs = (test_df["time"].diff() > self.RUN_GAP).cumsum().to_numpy()
+            runs = self._runs(test_df).to_numpy()
             power = pd.DataFrame(
                 {
                     "run": runs,

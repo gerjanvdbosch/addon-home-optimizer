@@ -68,9 +68,17 @@ def test_the_heat_given_is_the_rise_asked_plus_the_supplys_overshoot():
     assert rise_heat_w(4.5, 18.0, overshoot) == pytest.approx(4.5 * water_w_per_k)
     assert rise_heat_w(2.5, 18.0) == pytest.approx(2.5 * water_w_per_k)
 
-    for heat_w in (3000.0, 3500.0, 4000.0, 4800.0, 6000.0):
+    for heat_w in (3500.0, 4000.0, 4800.0, 6000.0):
         rise_k = asked_rise_k(heat_w, 18.0, overshoot)
         assert rise_heat_w(rise_k, 18.0, overshoot) == pytest.approx(heat_w)
+
+    # Less than the base rise gives with its overshoot (3.3 kW): the base
+    # rise, the overshoot known only from it up; less than the base rise
+    # itself (2.5 kW): as it is.
+    assert asked_rise_k(3000.0, 18.0, overshoot) == pytest.approx(2.0)
+    assert asked_rise_k(2000.0, 18.0, overshoot) == pytest.approx(
+        2000.0 / water_w_per_k
+    )
 
     def bias(heat_w: float, overshoot=ecodan.NO_OVERSHOOT) -> float:
         return setpoint_bias_k(

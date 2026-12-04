@@ -62,13 +62,6 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
     # runs: half a run in each split would validate a run on itself.
     TRAIN_RATIO = 0.80
 
-    # The least heat it moves: a low quantile rather than the minimum, as a
-    # single reading caught mid-defrost or mid-stop is not the compressor's
-    # lowest speed.
-    MIN_HEAT_QUANTILE = 0.10
-    # The most it moves, the same way: a high quantile, so one reading caught
-    # in a transient does not set it.
-    MAX_HEAT_QUANTILE = 0.90
     # The coolest supply it holds, the same way, over the readings held (see
     # runs): the supply on the controller's floor (real data, Sep-Nov 2026,
     # floor set at 24 degC: 24.9 at 0.10, 24.75 at 0.05, against 24.9 +- 0.15
@@ -214,8 +207,6 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
             supply_at_zero_outdoor_c=intercept,
             supply_per_outdoor_k=0.0,
             conductance_w_per_k=0.0,
-            min_heat_w=float(np.quantile(np.abs(heat), self.MIN_HEAT_QUANTILE)),
-            max_heat_w=float(np.quantile(np.abs(heat), self.MAX_HEAT_QUANTILE)),
             flow_lpm=float(np.median(flow)),
             min_supply_c=(
                 float(np.quantile(held_c, self.MIN_SUPPLY_QUANTILE))
@@ -257,7 +248,7 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
 
         logger.info(
             "%s calibrated: supply = %.1f %+.2f * T_out degC, "
-            "G = %.0f W/K (UA %.0f W/K at %.1f L/min), %.0f-%.0f W, "
+            "G = %.0f W/K (UA %.0f W/K at %.1f L/min), "
             "supply >= %.1f degC",
             self.label,
             self.model.supply_at_zero_outdoor_c,
@@ -265,8 +256,6 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
             self.model.conductance_w_per_k,
             self.model.pipe_ua_w_per_k,
             self.model.flow_lpm,
-            self.model.min_heat_w,
-            self.model.max_heat_w,
             self.model.min_supply_c,
         )
 

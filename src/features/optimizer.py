@@ -23,9 +23,7 @@ from domain.models import (
 )
 from domain.mpc import MPCConfig, MPCInput, MPCResult
 from domain.physics import (
-    CP_WATER_J_PER_KG_K,
     MIXED_TAP_WATER_C,
-    RHO_WATER_KG_PER_L,
     ZONE_PIPE_STATES,
     ZONE_SCREED_STATES,
     ZONE_SLAB_STATES,
@@ -35,6 +33,7 @@ from domain.physics import (
     lumped_tank_state_space,
     tank_front,
     tank_sensor_temperatures,
+    water_j_per_k,
     zone_floor,
     zone_heat_capacities,
     zone_heat_shortfall_j,
@@ -2305,7 +2304,6 @@ class MPCOptimizer:
                 if power_begin_h * 3600.0 < power_ramp_s:
                     power_share[k] = rising(power_begin_h, dt_hours[k], power_ramp_s)
         target_c = data.target_temperature_top
-        overall_target_max = max(data.target_temperature_top)
         heat_pump_max_c = self.thermal_model.heat_pump_max_tank_temperature_c
         identified_max_c = self.thermal_model.max_tank_temperature_c
         max_tank_c = (
@@ -2435,11 +2433,8 @@ class MPCOptimizer:
                         )
                     )
 
-                lift_j = (
-                    self.thermal_model.volume_l
-                    * RHO_WATER_KG_PER_L
-                    * CP_WATER_J_PER_KG_K
-                    * max(max_tank_c - heat_pump_max_c, 0.0)
+                lift_j = water_j_per_k(self.thermal_model.volume_l) * max(
+                    max_tank_c - heat_pump_max_c, 0.0
                 )
                 lift_steps = math.ceil(
                     lift_j / (booster_heat_w * self.config.step_hours * 3600.0)
@@ -2532,9 +2527,7 @@ class MPCOptimizer:
             required_c=required_c,
             overshoot_c=overshoot_c,
             power_lines=[
-                self._power_line_coefficients(
-                    outdoor_c[k] if outdoor_c else None, overall_target_max
-                )
+                self._power_line_coefficients(outdoor_c[k] if outdoor_c else None)
                 for k in range(num_steps)
             ],
             ramp=[
@@ -3301,9 +3294,7 @@ class MPCOptimizer:
         # and never need the booster at all (real data: a lower bound of 0.39
         # EUR against a 0.81 EUR legionella plan, and 30 s without proving it).
         if booster_possible:
-            heat_capacity_j_per_k = (
-                self.thermal_model.volume_l * RHO_WATER_KG_PER_L * CP_WATER_J_PER_KG_K
-            )
+            heat_capacity_j_per_k = water_j_per_k(self.thermal_model.volume_l)
             # In kelvin of the tank's: in joules the row's coefficients ran to
             # 1e6 and its bound to 5e7, far from the rest of the model's.
             booster_k = 0.0
@@ -3901,9 +3892,7 @@ class MPCOptimizer:
 
         return 1.0 - ramp_seconds / (2.0 * dt_seconds)
 
-    def _power_line_coefficients(
-        self, T_outdoor: float | None, overall_target_max: float
-    ) -> tuple[float, float]:
+    def _power_line_coefficients(self, T_outdoor: float | None) -> tuple[float, float]:
         """Coefficients (alpha, beta) of a linear approximation
         electrical_power_w[k] = alpha + beta * T for step k, where T stands
         for the MPC's own tank temperature at that step (model.T[k]).
@@ -3944,12 +3933,13 @@ class MPCOptimizer:
         charging (it must stay hotter to keep pushing heat in), which is
         exactly what T[k] represents, already decision-consistent with the
         rest of the model. The margin between T[k] and the real supply
-        temperature is the plate exchanger's approach measured on the boiler's own runs
-        (see _supply_margin_c). POWER_FIT_T_LOW_C/HIGH_C are
-        real T_supply values (q_th_at_power_fit_low_w/high_w are that fitted
-        line evaluated at those *real* T_supply values - see
-        HeatPumpCOPIdentifier._fit_q_th_line()), so COP is evaluated directly at
-        those values, with no margin added there - the margin only enters
+        temperature is the plate exchanger's approach measured on the boiler's
+        own runs (BoilerThermalModel.supply_margin_k; 0 where not measured).
+        POWER_FIT_T_LOW_C/HIGH_C are real T_supply values
+        (q_th_at_power_fit_low_w/high_w are that fitted line evaluated at
+        those *real* T_supply values - see
+        HeatPumpCOPIdentifier._fit_q_th_line()), so COP is evaluated directly
+        at those values, with no margin added there - the margin only enters
         when re-expressing the resulting (T_supply -> power) line in T[k]
         terms below (T_supply = T[k] + margin, so T[k] = T_supply - margin
         at each reference point); adding it a second time inside the COP
@@ -3964,7 +3954,7 @@ class MPCOptimizer:
         if self.cop_model is None or T_outdoor is None:
             return self.config.boiler_electrical_power_w, 0.0
 
-        margin = self._supply_margin_c(overall_target_max) + self._half_step_rise_k
+        margin = (self.thermal_model.supply_margin_k or 0.0) + self._half_step_rise_k
 
         power_low, power_high = map(
             float, self.cop_model.planned_power_at_reference_points(T_outdoor)
@@ -3993,8 +3983,7 @@ class MPCOptimizer:
         the tank as it warms, so the step draws as at its middle - the point
         the supply margin is measured against (see
         BoilerThermalIdentifier._identify_supply_margin). 0 without a measured
-        margin: the fallback margin is not measured against the tank's
-        middle."""
+        margin."""
 
         if self.thermal_model.supply_margin_k is None:
             return 0.0
@@ -4003,34 +3992,7 @@ class MPCOptimizer:
             self._heat_w
             * self.config.step_hours
             * 3600.0
-            / (
-                2.0
-                * RHO_WATER_KG_PER_L
-                * self.thermal_model.volume_l
-                * CP_WATER_J_PER_KG_K
-            )
-        )
-
-    def _supply_margin_c(self, overall_target_max: float) -> float:
-        """How much hotter the heat pump's supply runs than the tank it charges
-        (see _power_line_coefficients); 0 without a calibrated COP model.
-
-        The plate exchanger's measured approach (BoilerThermalModel.supply_margin_k)
-        where calibrated: a property of the exchanger, whatever the targets are. A model
-        calibrated before it existed falls back to the reference supply's margin
-        above the highest target until its next calibration - which a target
-        near that supply, such as a legionella run, drove to 0, costing every
-        run in the horizon as if the supply were no hotter than the tank.
-        """
-
-        if self.cop_model is None:
-            return 0.0
-
-        if self.thermal_model.supply_margin_k is not None:
-            return self.thermal_model.supply_margin_k
-
-        return max(
-            self.cop_model.reference_supply_temperature_c - overall_target_max, 0.0
+            / (2.0 * water_j_per_k(self.thermal_model.volume_l))
         )
 
     # Typical floor-heating supply temperature. Space heating runs the
@@ -4070,44 +4032,27 @@ class MPCOptimizer:
         return float(cop_model.clamped_cop(outdoor_c, supply_c, heat_w))
 
     def least_heat_w(
-        self, outdoor_c: float, cooling: bool = False, flow_lpm: float | None = None
+        self,
+        outdoor_c: float,
+        cooling: bool = False,
+        flow_lpm: float | None = None,
+        water_c: float | None = None,
     ) -> float:
-        """The least heat (W, a magnitude) a zone run moves at this outdoor
-        temperature, a floor at the room's temperature: heating, the
-        compressor at its least speed there (see
-        HeatPumpCOPModel.held_speed_hz), or the controller's least rise over
-        the return at this flow (default the floor circuit's) where that is
-        more; else, or before that is known, the floor's runs' least
-        (FloorCircuitModel.min_heat_w). 0.0 without a floor circuit model.
-
-        The controller holds the water's rise, not the compressor's speed: at
-        its least the base rise and the supply's overshoot (see
-        domain.ecodan.rise_heat_w), so fewer loops open, with less flow, take
-        less heat (real data, 1 Sep-30 Nov 2026, settled quarters at the
-        least ask: 3.8 kW at 20 L/min, 3.5 kW at 18), and a frosting coil -
-        less heat per turn (see HeatPumpCOPModel.frost_heat_loss) - reaches
-        it only at a higher speed."""
+        """The least heat (W, a magnitude) a zone run of this mode moves at
+        this outdoor temperature, at this flow (default the floor circuit's)
+        and, cooling, the floor's water at water_c: its mode's COP model's
+        (see domain.ecodan.least_heat_w). 0.0 without a floor circuit
+        model or the mode's COP model: no least known."""
 
         circuit = self.floor_circuit_model
-
-        if circuit is None:
-            return 0.0
-
         model = self.space_cop_model
 
-        if cooling or model is None or model.cooling:
-            return circuit.min_heat_w
+        if circuit is None or model is None or model.cooling != cooling:
+            return 0.0
 
-        least_w = model.held_heat_w(outdoor_c)
-        flow_lpm = flow_lpm or circuit.flow_lpm
-
-        if least_w and flow_lpm:
-            least_w = max(
-                least_w,
-                ecodan.rise_heat_w(ecodan.MIN_RISE_K, flow_lpm, model.supply_overshoot),
-            )
-
-        return least_w or circuit.min_heat_w
+        return ecodan.least_heat_w(
+            model, outdoor_c, flow_lpm or circuit.flow_lpm, water_c
+        )
 
     def _add_space_heating(
         self,
@@ -4164,20 +4109,24 @@ class MPCOptimizer:
                 "ground's temperature (MPCInput.zone_ground_c)."
             )
 
-        # The same compressor serves both, so its output is the tank's nominal
-        # heat - but the zone no more than its runs have moved (see
-        # FloorCircuitModel.max_heat_w), the range its COP model was fitted in.
-        # Beyond it that model is extrapolated, and wrongly: at the tank's
-        # 6.5 kW and a 29 degC supply it gave a COP of 5.9 where the tank's
-        # runs at that output and supply measured 4.0-4.2 (real data, Oct
-        # 2026; the floor's runs at 3.4-4.4 kW were within 10% of it), so the
-        # plan ran the floor flat out at a high supply on a cheap-looking COP.
-        operating_range = self.floor_circuit_model
-        max_heat_w = (
-            min(self._heat_w, operating_range.max_heat_w)
-            if operating_range is not None and operating_range.max_heat_w
-            else self._heat_w
-        )
+        zone_outdoor_c = [
+            float(outdoor_c[k]) if outdoor_c else float(data.ambient_temperature)
+            for k in range(num_steps)
+        ]
+        # The most heat each step: the compressor's own output at the step's
+        # outdoor temperature, as its tank runs measure it at the speed the
+        # unit allows there (see BoilerThermalModel.heat_at) - the same
+        # compressor, and at the floor's cooler supply no less (real data, Oct-
+        # Dec 2026: the floor's most 4.7-5.9 kW at -5 to 0 degC and 6.2-6.8 at
+        # 5-10 degC, the tank's 4.9-5.6 and 6.2-6.3). Above the heat the
+        # floor's runs moved most the COP model holds (the power within 1% at
+        # 5.1-6.5 kW, read in bands of the heat the speed gives - in bands of
+        # the measured heat its 0.5 K rise steps sort a low reading low and
+        # made it look 20% off), so no range of its own bounds it.
+        most_heat_w = [self._heat_at(outdoor) for outdoor in zone_outdoor_c]
+        model.space_most_heat_w = most_heat_w
+        # Where one bound serves every step.
+        max_heat_w = max(most_heat_w)
         cooling = bool(data.zone_cooling)
         # The sign of the heat the zone's mode brings into the floor.
         sign = -1.0 if cooling else 1.0
@@ -4362,11 +4311,6 @@ class MPCOptimizer:
 
             return discretized[hours]
 
-        zone_outdoor_c = [
-            float(outdoor_c[k]) if outdoor_c else float(data.ambient_temperature)
-            for k in range(num_steps)
-        ]
-
         # The three-way valve hands a heating run over either way: from the
         # tank to the zone - the loop is then hotter than the floor needs, and
         # that heat flows on into it - and from the zone to the tank, the loop
@@ -4445,19 +4389,21 @@ class MPCOptimizer:
                 ]
             )
 
-        def states_with(heat_w: float, moved_per_w: list[float]) -> list[np.ndarray]:
+        def states_with(
+            heat_w: Sequence[float], moved_per_w: list[float]
+        ) -> list[np.ndarray]:
             state = initial
             states = [state]
 
             for k in range(num_steps - 1):
                 a_d, b_d = zone_step(k)
-                state = a_d @ state + b_d @ inputs_at(k, heat_w, moved_per_w[k])
+                state = a_d @ state + b_d @ inputs_at(k, heat_w[k], moved_per_w[k])
                 states.append(state)
 
             return states
 
         # Left alone, no floor heat lands anywhere, whichever loops are open.
-        unheated = states_with(0.0, [0.0] * num_steps)
+        unheated = states_with([0.0] * num_steps, [0.0] * num_steps)
 
         # Each rest room's own thermostat holds its loops open while the room
         # is below its setpoint: the plan takes it open in the steps it would
@@ -4499,7 +4445,7 @@ class MPCOptimizer:
 
         # Every state lies between these two for any plan: the zone's response
         # is monotone in the heat, which runs from 0 to flat out either way.
-        flat_out = states_with(sign * max_heat_w, moved_per_w)
+        flat_out = states_with([sign * w for w in most_heat_w], moved_per_w)
         warmest = [np.maximum(a, b) for a, b in zip(flat_out, unheated, strict=True)]
         coolest = [np.minimum(a, b) for a, b in zip(flat_out, unheated, strict=True)]
         reachable_c = [float(observation @ state) for state in warmest]
@@ -4513,7 +4459,7 @@ class MPCOptimizer:
         for k in range(num_steps):
             # Heat only flows to the zone while the valve points at it.
             model.zone_constraints.add(
-                sign * model.q_space_w[k] <= max_heat_w * model.space_on[k]
+                sign * model.q_space_w[k] <= most_heat_w[k] * model.space_on[k]
             )
 
             # One compressor, one demand at a time. Sequential within a run is
@@ -4824,9 +4770,19 @@ class MPCOptimizer:
         model.zone_floor_flow_lpm = flow_lpm
         # The least heat each step (see least_heat_w), never past the most, so
         # a run stays possible.
+        # Cooling's at the water the floor gives back, the floor left alone:
+        # taken at the floor it comes back from, which it stays below by the
+        # heat times 1/G less 1/(flow c_p) - ~0.5 K at the least, 2% of it.
         least_heat_w = [
-            min(self.least_heat_w(outdoor, cooling, flow), max_heat_w)
-            for outdoor, flow in zip(zone_outdoor_c, flow_lpm, strict=True)
+            min(
+                self.least_heat_w(
+                    outdoor, cooling, flow, sink_c(k, unheated[k]) if cooling else None
+                ),
+                most_heat_w[k],
+            )
+            for k, (outdoor, flow) in enumerate(
+                zip(zone_outdoor_c, flow_lpm, strict=True)
+            )
         ]
         conductance = [
             float(floor_circuit_conductance_w_per_k(operating, living + rest, flow))
@@ -4927,7 +4883,7 @@ class MPCOptimizer:
 
                 if coolest_c < no_excess_c:
                     most_w = (
-                        min(g * (operating.min_supply_c - coolest_c), max_heat_w)
+                        min(g * (operating.min_supply_c - coolest_c), most_heat_w[k])
                         - least_heat_w[k]
                     )
                     excess_line[k] = (no_excess_c, coolest_c, most_w)
@@ -4954,7 +4910,7 @@ class MPCOptimizer:
                             min(
                                 conductance[k]
                                 * (operating.min_supply_c - sink_c(k, state)),
-                                max_heat_w,
+                                most_heat_w[k],
                             )
                             - least_heat_w[k]
                         )
@@ -5004,7 +4960,7 @@ class MPCOptimizer:
                 k
                 for k in lifting
                 if excess_line[k][1]
-                < operating.min_supply_c - max_heat_w / conductance[k]
+                < operating.min_supply_c - most_heat_w[k] / conductance[k]
             ],
             domain=pyo.Binary,
         )
@@ -5103,7 +5059,7 @@ class MPCOptimizer:
                 if run is not None:
                     no_excess_c, coolest_c, most_w = excess_line[k]
                     # The floor below which the most heat caps G (S - sink).
-                    cap_c = operating.min_supply_c - max_heat_w / g
+                    cap_c = operating.min_supply_c - most_heat_w[k] / g
                     lift_w = least_heat_w[k] + g * (no_excess_c - sink(k))
                     full_w = g * (operating.min_supply_c - coolest_c)
 
@@ -5123,7 +5079,7 @@ class MPCOptimizer:
                             - g * (cap_c - coolest_c) * capped
                         )
                         model.zone_constraints.add(
-                            model.q_space_w[k] >= max_heat_w * (run + capped - 1)
+                            model.q_space_w[k] >= most_heat_w[k] * (run + capped - 1)
                         )
 
                 # What that heat draws: the heat over the COP (EER) at the
@@ -5164,7 +5120,7 @@ class MPCOptimizer:
                             start_power_w - draw_w(k, least_heat_w[k], reference_c)
                         ) * opened[k]
 
-                    for point_w in np.linspace(0.0, max_heat_w, 7):
+                    for point_w in np.linspace(0.0, most_heat_w[k], 7):
                         at_w = draw_w(k, point_w, reference_c)
                         per_w = draw_w(k, point_w + 1.0, reference_c) - at_w
                         per_k = (draw_w(k, point_w, reference_c + 0.1) - at_w) / 0.1
@@ -5199,7 +5155,7 @@ class MPCOptimizer:
             # than its runs covered - the heat pump gives what it can, and the
             # floor's uptake only caps it.
             supply = operating.supply_c(zone_outdoor_c[k])
-            if g * (supply - low) <= max_heat_w:
+            if g * (supply - low) <= most_heat_w[k]:
                 model.zone_constraints.add(model.q_space_w[k] >= floor_w)
 
         # Within a cooling run the supply only falls, within a heating run it
@@ -5241,7 +5197,7 @@ class MPCOptimizer:
                 low_c, high_c = sink_c(k, coolest[k]), sink_c(k, warmest[k])
 
                 return (
-                    low_c - max_heat_w / conductance[k],
+                    low_c - most_heat_w[k] / conductance[k],
                     high_c - least_heat_w[k] / conductance[k],
                 )
 
@@ -5323,10 +5279,10 @@ class MPCOptimizer:
 
                 reference_c = sink_c(k, unheated[k])
 
-                if draw_w(k, max_heat_w, reference_c) <= surplus_w[k]:
-                    return max_heat_w
+                if draw_w(k, most_heat_w[k], reference_c) <= surplus_w[k]:
+                    return most_heat_w[k]
 
-                low_w, high_w = 0.0, max_heat_w
+                low_w, high_w = 0.0, most_heat_w[k]
 
                 # The draw rises with the heat: halved to within a watt.
                 while high_w - low_w > 1.0:
@@ -5592,6 +5548,7 @@ class MPCOptimizer:
         zone_floor_flow_lpm: tuple[float | None, ...] = ()
         space_supply_c: tuple[float, ...] = ()
         space_least_heat_w: tuple[float, ...] = ()
+        space_most_heat_w = tuple(getattr(model, "space_most_heat_w", ()))
         space_electrical_w: tuple[float, ...] = ()
 
         if hasattr(model, "q_space_w"):
@@ -5661,6 +5618,7 @@ class MPCOptimizer:
             zone_floor_flow_lpm=zone_floor_flow_lpm,
             space_supply_c=space_supply_c,
             space_least_heat_w=space_least_heat_w,
+            space_most_heat_w=space_most_heat_w,
             space_electrical_w=space_electrical_w,
             electricity_kwh=sum(electricity_step_kwh),
             grid_kwh=sum(grid_step_kwh),

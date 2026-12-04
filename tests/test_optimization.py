@@ -11,6 +11,7 @@ import pytest
 
 from app.optimization import Optimization
 from app.state import StateManager
+from domain import ecodan
 from domain.config import BoilerConfig, HeatPumpStates, LegionellaConfig, PricesConfig
 from domain.models import BoilerThermalModel, HeatPumpCOPModel
 from domain.mpc import MPCConfig, MPCInput, MPCResult
@@ -902,6 +903,25 @@ def test_a_settled_heating_run_is_set_the_planned_heat_above_its_return():
     assert (
         Optimization.zone_supply_c(30.0, 4000.0, 26.1, 20.0, None, None, False) == 29.0
     )
+
+
+def test_a_heating_setpoint_asks_less_by_the_supplys_overshoot():
+    """The supply runs over a small rise asked (0.6 K at the 2 K base rise,
+    none from 3.3 K): 3.5 kW from 18 L/min is 2.8 K given, 2.3 K asked over
+    a 24.0 degC return - 26.5 degC, where the full rise asked 27.0. A large
+    rise has no overshoot, and the base rise is the least asked."""
+
+    overshoot = (0.6, 3.3)
+
+    def setpoint(heat_w: float, overshoot=ecodan.NO_OVERSHOOT) -> float:
+        return Optimization.zone_supply_c(
+            30.0, heat_w, 24.0, 18.0, None, None, False, overshoot
+        )
+
+    assert setpoint(3500.0) == 27.0
+    assert setpoint(3500.0, overshoot) == 26.5
+    assert setpoint(5000.0, overshoot) == setpoint(5000.0) == 28.0
+    assert setpoint(3200.0, overshoot) == 26.0
 
 
 def test_a_heating_setpoint_never_falls_within_its_run():

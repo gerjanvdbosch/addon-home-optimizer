@@ -17,7 +17,8 @@ import math
 
 import numpy as np
 
-from domain.physics import CP_WATER_J_PER_KG_K, RHO_WATER_KG_PER_L
+from domain.models import HeatPumpCOPModel
+from domain.physics import water_w_per_k
 
 MIN_RISE_K = 2.0
 COLD_MIN_RISE_K = 4.0
@@ -37,12 +38,6 @@ def _cold_factor(outdoor_c: float) -> float:
         COLD_FACTOR_MAX
         * ((MILD_C - min(max(outdoor_c, COLD_C), MILD_C)) / (MILD_C - COLD_C)) ** 2
     )
-
-
-def water_w_per_k(flow_lpm: float) -> float:
-    """The heat the water carries per K of rise (W/K) at this flow."""
-
-    return flow_lpm / 60.0 * RHO_WATER_KG_PER_L * CP_WATER_J_PER_KG_K
 
 
 # (K over the flow setpoint at the base rise, rise K asked where it is gone):
@@ -74,11 +69,55 @@ def rise_heat_w(
     return (rise_k + supply_overshoot_k(rise_k, overshoot)) * water_w_per_k(flow_lpm)
 
 
+def least_heat_w(
+    model: HeatPumpCOPModel,
+    outdoor_c,
+    flow_lpm,
+    water_c=None,
+):
+    """The least heat (W, a magnitude) a settled run of the model's mode moves
+    at this outdoor temperature and water flow (L/min): the heat its speed
+    line gives at the speed it holds there (see HeatPumpCOPModel.
+    held_speed_hz and speed_heat_w_at), drawn from the outdoor air heating,
+    from the floor's water at water_c (degC) cooling; or, heating, where
+    more, the water's flow times the base rise the controller holds it to
+    over the return, the supply overshooting it (rise_heat_w). 0.0 for a
+    term not yet calibrated. Scalars or arrays.
+
+    Two limits, the larger of which sets the heat: the compressor turns no
+    slower than the speed it holds, and the controller asks for no less than
+    its base rise, which on more open loops, at more flow, takes the
+    compressor faster (real heating data, 10 Nov-3 Dec 2026: 3.2 kW at 18
+    L/min, 3.6 at 20). Cooling holds the supply at its setpoint: no least
+    drop. A single smooth formula over both, its sharpness fitted, came out
+    as their maximum; linear ones in speed, outdoor, flow and the water's
+    temperatures fitted worse held out and went below the compressor's least
+    outside the readings (4 Dec 2026)."""
+
+    compressor_w = 0.0
+
+    if model.held_speed_hz and model.speed_heat_w:
+        speed_hz = np.interp(outdoor_c, model.held_speed_outdoor_c, model.held_speed_hz)
+        compressor_w = model.speed_heat_w_at(speed_hz, outdoor_c, water_c)
+
+    if model.cooling:
+        return compressor_w
+
+    return np.maximum(
+        compressor_w, rise_heat_w(MIN_RISE_K, flow_lpm, model.supply_overshoot)
+    )
+
+
 def asked_rise_k(
     heat_w: float, flow_lpm: float, overshoot: tuple[float, float] = NO_OVERSHOOT
 ) -> float:
     """The rise over the return (K) to ask for heat_w into the floor: the
-    inverse of rise_heat_w, the overshoot falling with the rise asked."""
+    inverse of rise_heat_w, the overshoot falling with the rise asked. Never
+    under the base rise for heat between its rise and what the base rise
+    gives with its overshoot: the overshoot is known from the base rise up
+    (see HeatPumpCOPModel.supply_overshoot_k), and the controller asks no
+    less there itself (see least_heat_w). Heat under the base rise itself is
+    asked as it is."""
 
     given_k = heat_w / water_w_per_k(flow_lpm)
     at_base_k, gone_k = overshoot
@@ -88,7 +127,7 @@ def asked_rise_k(
 
     per_k = at_base_k / (gone_k - MIN_RISE_K)
 
-    return (given_k - per_k * gone_k) / (1.0 - per_k)
+    return max((given_k - per_k * gone_k) / (1.0 - per_k), min(given_k, MIN_RISE_K))
 
 
 def min_rise_k(outdoor_c: float) -> float:
