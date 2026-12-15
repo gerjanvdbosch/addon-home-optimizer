@@ -44,16 +44,31 @@ class Identification:
 
             saved = self.path / f"{identifier.name}.joblib"
 
+            # Data that cannot be loaded - the database down at that hour -
+            # says nothing about the model: the saved one stays in use.
+            try:
+                identifier, df = self._prepare(identifier, config.days, end)
+            except Exception as error:
+                if config.target:
+                    raise
+
+                logger.error(
+                    "Loading data to calibrate %s failed, keeping its saved model: %s",
+                    identifier.name,
+                    error,
+                )
+                continue
+
             # Two attempts, and only where there is something to retry with: a
             # previously saved model is the one thing here that can be stale, so
             # a first failure drops it and refits from scratch. Deciding that by
             # matching the message text was worse than useless - it recognised
             # one library's wording and would have gone quietly unhandled the
-            # day that wording changed.
+            # day that wording changed. Its file stays until a new model
+            # replaces it: should the refit fail too, the plan still has it.
             for attempt in range(2):
                 try:
-                    identifier, df = self._prepare(identifier, config.days, end)
-                    identifier.calibrate(df)
+                    identifier.calibrate(df.copy(deep=False))
                     identifier.save(self.path)
                     break
                 except Exception as error:
@@ -64,7 +79,6 @@ class Identification:
                             identifier.name,
                             error,
                         )
-                        saved.unlink(missing_ok=True)
                         identifier.model = None
                         continue
 

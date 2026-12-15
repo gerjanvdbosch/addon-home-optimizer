@@ -333,6 +333,18 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
     # a fortnight after it (21 Aug - 16 Oct: 0.39 people wrong over a day
     # against 0.27 from three weeks, 0.27 from four).
     HABIT_HISTORY_DAYS = 21
+    # Who is home takes its weekday's habit from longer: a tracker drops out
+    # for days (a phone's changing Wi-Fi address: 18 Oct - 3 Nov and 19 - 21
+    # Nov 2026), and three weeks then leave a quarter hour one or two days to
+    # take its median from, or none. Walk-forward (issued hourly 1 Sep - 14
+    # Dec 2026, a day ahead) 0.252, 0.229, 0.207, 0.205 and 0.203 people
+    # wrong from three, four, five, six and eight weeks, eight better in 9 of
+    # 13 weeks; worse only in October, while the summer's weeks were still in
+    # it. Six: as good, and a new routine outvotes the old within three
+    # weeks. Not the shutters', which follow the season (eight weeks: 24.0
+    # against 22.7 W of the thermostat room's sun off in September, 23.8
+    # against 19.1 W in October).
+    PRESENCE_HABIT_DAYS = 42
     # The span the filter's corrections are averaged over within a day before
     # their median over the days is taken (see room_heat_habit): the
     # thermostat reports every 30-60 minutes, so most quarter hours carry
@@ -381,7 +393,13 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
     # (least_squares' ftol, 1e-8 by default). Real data, 365 d to 5 Nov 2026:
     # 133 -> 99 Jacobians of ~1.4 s each, every parameter within 0.1 of its
     # standard error of the tighter fit - the data cannot tell them apart.
-    FIT_COST_TOLERANCE = 1e-6
+    # At 1e-6 the winning screed refit then crept along the window opening's
+    # spread towards its bound, a step at the quarter hour (real data to 14
+    # Dec 2026: 140 of its 150 evaluations for 0.06% of its cost); at 1e-5 the
+    # calibration took 84 s against 197, ended 0.0005 lower, and predicted
+    # alike walk-forward (9 folds, 1 Sep - 13 Dec: living and upstairs within
+    # 0.0006 K, none worse).
+    FIT_COST_TOLERANCE = 1e-5
 
     # Envelope conductance of a whole dwelling of this size, from a very well
     # insulated new build to a poorly insulated older one. A sanity range, not
@@ -703,10 +721,10 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         # (see SouthGlazing.extensions): side -> depth over its width. Fixed,
         # not fitted.
         self.extensions: dict[str, float] = {}
-        # The floor's screed, (capacity J/K, conductance to its slab W/K), read
-        # off the floor's runs by calibrate (see _fit_screed) and held through
-        # its last fit.
-        self.screed: tuple[float, float] = (0.0, 0.0)
+        # The floor's screed, (capacity J/K, conductance to its slab W/K, the
+        # pipes' UA to it W/K), read off the floor's runs by calibrate (see
+        # _fit_screed) and held through its last fit.
+        self.screed: tuple[float, float, float] = (0.0, 0.0, 0.0)
         # The living room's slab to the ground (see
         # BuildingConfig.ground_floor_rc), set by dataset(); none until then.
         self.ua_ground_w_per_k = 0.0
@@ -1012,6 +1030,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             weekend_asleep_until_hour=self.sleep[5],
             screed_capacity_j_per_k=self.screed[0],
             screed_to_slab_w_per_k=self.screed[1],
+            screed_pipe_ua_w_per_k=self.screed[2],
             screed_layer_w_per_k=float(x[20]),
             awake_in_living_fraction=float(x[21]),
             ua_living_air_w_per_k=float(x[22]),
@@ -1039,6 +1058,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             self.screed = (
                 self.model.screed_capacity_j_per_k,
                 self.model.screed_to_slab_w_per_k,
+                self.model.screed_pipe_ua_w_per_k,
             )
             self.sleep = (
                 self.model.asleep_from_hour,
@@ -1565,22 +1585,23 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         irradiance = df["I_facade_w_per_m2"].to_numpy(dtype=float)
         direct = df["I_facade_direct_w_per_m2"].to_numpy(dtype=float)
         sun_from_normal = df["sun_from_normal_deg"].to_numpy(dtype=float)
-        # The direct sun the extensions' side walls and the obstructions
-        # across the street take off the thermostat's room's glazing; the
-        # rest's, upstairs, looks over them.
-        beside = direct * (
+        # The direct sun the obstructions across the street leave both
+        # floors' glazing (see BuildingThermalModel.horizon_east_deg), and of
+        # it what the extensions' side walls leave the thermostat's room's -
+        # the rest's, upstairs, looks over those.
+        visible = direct * horizon_visible_fraction(
+            df["sun_elevation_deg"].to_numpy(dtype=float),
+            sun_from_normal,
+            model.horizon_east_deg,
+            model.horizon_west_deg,
+        )
+        beside = visible * (
             1.0
             - extension_shaded_fraction(
                 sun_from_normal,
                 model.extension_east_depth_ratio,
                 model.extension_west_depth_ratio,
             )
-        )
-        shaded = direct - beside * horizon_visible_fraction(
-            df["sun_elevation_deg"].to_numpy(dtype=float),
-            sun_from_normal,
-            model.horizon_east_deg,
-            model.horizon_west_deg,
         )
         closed_gain = model.closed_shutter_gain_fraction
         # The open glass passes its full gain, onto the floor and furnishings;
@@ -1590,9 +1611,13 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             (
                 model.a_eff_m2,
                 df["open_living"].to_numpy(dtype=float),
-                irradiance - shaded,
+                irradiance - direct + beside,
             ),
-            (model.a_eff_rest_m2, df["open_rest"].to_numpy(dtype=float), irradiance),
+            (
+                model.a_eff_rest_m2,
+                df["open_rest"].to_numpy(dtype=float),
+                irradiance - direct + visible,
+            ),
         )
         q_open = [solar_gain_w(a, open_, facade) for a, open_, facade in glazing]
         q_shut = [
@@ -2113,13 +2138,17 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         # the spread as weighed, 0.074 K, the living room 0-3% worse.
         f_scale = self.SENSOR_RESOLUTION_K / np.sqrt(12.0)
 
-        # By least squares first with the horizons open, each side's angle the
-        # data shows from there (see _horizon_scan), and the robust fit last
-        # with only those sides free. One robust fit rather than one before
-        # the scan and another after it, which crept along the loss's kink for
-        # most of its steps (365 d to 5 Nov 2026: 31 -> 22 s, every parameter
-        # within 0.04 of its standard error; walk-forward as above the same,
-        # its 15 Oct fit no longer finding a west horizon of 24 deg).
+        # Robust from the initial values with the horizons open, each side's
+        # angle the data shows from there (see _horizon_scan), then robust
+        # again with only those sides free, from that fit and from the initial
+        # values with the angles as scanned - two fixed starts, so the same
+        # data gives the same model: from the first the fit can settle in a
+        # corner it does not leave, the air's capacity and the windows'
+        # closing hour at their bounds (real data to 6 Dec 2026: cost 1.710
+        # from it against 1.695 from the initial values, c_mass 12 against 25
+        # MJ/K). No least-squares fit first: it settled in that corner itself
+        # and took 95% of the time (real data to 14 Dec 2026: 203 s, the model
+        # the same to the digit; 9 weeks walk-forward the same).
         # Twice: without a screed, then with the screed read off the slabs
         # that first fit estimates (see _fit_screed) - never off the saved
         # model's, so the same data gives the same model however often it
@@ -2132,38 +2161,53 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         # 0.068-0.086 against 0.069-0.092 K, runs 0.081-0.129 against
         # 0.082-0.125 K, the floor's heat 205-260 against 205-294 W, without
         # any screed 262-540 W), at 15-17 MJ/K and 700-1100 W/K.
-        self.screed = (0.0, 0.0)
+        # Each of the first round's two fits gives its own screed, and the
+        # model is refitted robustly with it from that fit:
+        # the first round's two lie close without a screed, and the screed
+        # read off the lower one can hold the second round in a corner the
+        # other's does not (real data to 14 Dec 2026: first round 1.6880
+        # against 1.6892, the air's capacity and the windows' closing hour at
+        # their bounds in the lower; its screed 5.4 MJ/K at its 8400 W/K bound
+        # held the refit there at 1.6882, the other's 11.3 MJ/K and 1220 W/K
+        # gave 1.6470). Only the robust refit, no second least-squares fit and
+        # scan: those took 95% of the time (386 s each on that data, the
+        # model the same to 0.1 of a standard error), and the refit from the
+        # initial values never came out lower (1.6614 and 1.6922).
+        self.screed = (0.0, 0.0, 0.0)
+        self.horizon_seen = (False, False)
+        x, _, _ = self._fit(train_df, plan, self._bounds()[1], f_scale)
+        angles = self._horizon_scan(x, train_df, plan, f_scale)
+        self.horizon_seen = (angles[0] > 0.0, angles[1] > 0.0)
+        x[[23, 24]] = angles
+        initial = self._bounds()[1].copy()
+        initial[[23, 24]] = angles
+        fits = [
+            ((0.0, 0.0, 0.0), self._fit(train_df, plan, start, f_scale))
+            for start in (x, initial)
+        ]
+        refits = []
 
-        while True:
-            self.horizon_seen = (False, False)
-            x, _, _ = self._fit(train_df, plan)
-            angles = self._horizon_scan(x, train_df, plan, f_scale)
-            self.horizon_seen = (angles[0] > 0.0, angles[1] > 0.0)
-            x[[23, 24]] = angles
-            # From that fit and from the initial values, the horizons as
-            # scanned, the lower cost kept: with the horizons open the first
-            # fit can settle in a corner the robust fit does not leave - the
-            # air's capacity and the windows' closing hour at their bounds, and
-            # the screed then capped by the light mass that left (real data to
-            # 6 Dec 2026: robust cost 1.710 from it against 1.695 from the
-            # initial values, c_mass 12 against 25 MJ/K). Two fixed starts, so
-            # the same data still gives the same model.
-            initial = self._bounds()[1].copy()
-            initial[[23, 24]] = angles
-            x, std_errors, _ = min(
-                (self._fit(train_df, plan, (start, f_scale)) for start in (x, initial)),
-                key=lambda fit: fit[2],
-            )
+        for _, (x, _, _) in fits:
+            self.screed = (0.0, 0.0, 0.0)
             self.model = self._model_from_parameters(x)
-
-            if self.screed[0]:
-                break
-
             self.screed = self._fit_screed(df)
 
             # Too few runs to read one off: the fit without it stands.
-            if not self.screed[0]:
-                break
+            if self.screed[0]:
+                refits.append((self.screed, self._fit(train_df, plan, x, f_scale)))
+
+        self.screed, (x, std_errors, cost) = min(
+            refits or fits, key=lambda fit: fit[1][2]
+        )
+        self.model = self._model_from_parameters(x)
+        logger.info(
+            "Building thermal calibration: kept screed %.1f MJ/K at %.0f W/K, "
+            "cost %.4f (of %s)",
+            self.screed[0] / 1e6,
+            self.screed[1],
+            cost,
+            ", ".join(f"{fit[1][2]:.4f}" for fit in refits or fits),
+        )
 
         self.parameter_std_errors = dict(
             zip(self.PARAMETER_NAMES, std_errors, strict=True)
@@ -2198,18 +2242,15 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         self,
         train_df: pd.DataFrame,
         plan,
-        robust: tuple[np.ndarray, float] | None = None,
+        start: np.ndarray,
+        f_scale: float,
     ) -> tuple[np.ndarray, np.ndarray, float]:
-        """(parameters, their standard errors, the fit's cost) fitted within
-        the current bounds (see _bounds): by least squares from the initial
-        values, or with soft_l1 at f_scale from the (parameters, f_scale)
-        given - a previous fit's, starting over took the add-on minutes."""
+        """(parameters, their standard errors, the fit's cost) fitted with
+        soft_l1 at f_scale within the current bounds (see _bounds), from the
+        parameters given."""
 
-        lower, initial, upper = self._bounds()
-        loss, f_scale = "linear", 1.0
-        if robust is not None:
-            initial = np.clip(robust[0], lower, upper)
-            loss, f_scale = "soft_l1", robust[1]
+        lower, _, upper = self._bounds()
+        initial = np.clip(start, lower, upper)
 
         # Only what is not held by the configuration (see _bounds).
         free = lower < upper
@@ -2241,7 +2282,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             initial[free],
             jac=jacobian,
             bounds=(lower[free], upper[free]),
-            loss=loss,
+            loss="soft_l1",
             f_scale=f_scale,
             x_scale="jac",
             ftol=self.FIT_COST_TOLERANCE,
@@ -2866,9 +2907,14 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
     ) -> tuple[float, float]:
         """Each side's horizon (deg) that no single day sets: on a grid of
         HORIZON_SCAN_STEP_DEG, the angle where a fit's robust cost is lowest
-        with everything else held at x and the other side open, robust to any
-        one local day either way (see _robust_horizon). Every angle of a side
-        in one pass, like a Jacobian."""
+        with everything else held at x, robust to any one local day either way
+        (see _robust_horizon). Every angle of a side in one pass, like a
+        Jacobian. Each side with the other at its own scanned angle, from
+        open, side after side until neither moves: the house carries a
+        morning's sun into the afternoon, so a side scanned with the other
+        wrongly open takes up its error - on the synthetic house, an east
+        horizon of 16 degrees left open asked for 6 in the west, which has
+        none, once both floors' glass saw the horizon."""
 
         grid = np.arange(
             0.0,
@@ -2881,18 +2927,28 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             return_inverse=True,
         )
         angles = [0.0, 0.0]
+        seen: set[tuple[float, float]] = set()
 
-        for side, index in enumerate((23, 24)):
-            points = np.repeat(x[None], len(grid), axis=0)
-            points[:, index] = grid
-            # least_squares' soft_l1 (see _fit) up to a constant factor, per
-            # scored row - each thermometer's residual a column of its own.
-            squared = (self._window_residuals(points, train_df, plan) / f_scale) ** 2
-            cost = (np.sqrt(1.0 + squared) - 1.0).reshape(len(grid), len(rows), -1)
-            per_day = np.stack(
-                [np.bincount(day, weights=angle.sum(axis=-1)) for angle in cost]
-            )
-            angles[side] = _robust_horizon(grid, per_day)
+        # Until a pass moves neither side, or returns to angles it gave
+        # before: on a grid the angles can only settle or cycle.
+        while tuple(angles) not in seen:
+            seen.add(tuple(angles))
+
+            for side, index in enumerate((23, 24)):
+                points = np.repeat(x[None], len(grid), axis=0)
+                points[:, (24, 23)[side]] = angles[1 - side]
+                points[:, index] = grid
+                # least_squares' soft_l1 (see _fit) up to a constant factor,
+                # per scored row - each thermometer's residual a column of its
+                # own.
+                squared = (
+                    self._window_residuals(points, train_df, plan) / f_scale
+                ) ** 2
+                cost = (np.sqrt(1.0 + squared) - 1.0).reshape(len(grid), len(rows), -1)
+                per_day = np.stack(
+                    [np.bincount(day, weights=angle.sum(axis=-1)) for angle in cost]
+                )
+                angles[side] = _robust_horizon(grid, per_day)
 
         logger.info(
             "Building thermal calibration: horizon %.0f deg east and %.0f west of "
@@ -2985,6 +3041,52 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         asleep_w, _, to_bed, up, spread = (float(value) for value in result.x)
 
         return asleep_w, to_bed, up, spread
+
+    def read_with_water(
+        self,
+        model: BuildingThermalModel,
+        prepared: pd.DataFrame,
+        inputs: np.ndarray,
+        schedule: ScheduledSystem | None,
+        pipe_ua_w_per_k: float | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """(the filter's estimate of every state at each row of a prepared
+        frame, the row of states the floor's water gives its heat against
+        there): from the thermometers and, while the floor runs, the water
+        (see _water_reading) - the estimate a plan starts from."""
+
+        water, water_rows = self._water_reading(model, prepared, pipe_ua_w_per_k)
+        observation = np.concatenate(
+            [
+                np.broadcast_to(
+                    zone_observations(model), (len(prepared), 2, zone_size(model))
+                ),
+                water_rows[:, None, :],
+            ],
+            axis=1,
+        )
+        estimates = kalman_states(
+            *zone_state_space(model),
+            np.column_stack(
+                [prepared[["T_living", "T_rest"]].to_numpy(dtype=float), water]
+            ),
+            inputs,
+            prepared["dt_seconds"].to_numpy(dtype=float),
+            self.PROCESS_NOISE_W,
+            (
+                self.SENSOR_RESOLUTION_K**2 / 12.0,
+                self.SENSOR_RESOLUTION_K**2 / 12.0,
+                self.WATER_READING_K**2,
+            ),
+            observation,
+            self.DISTURBANCE_INPUTS,
+            schedule,
+            reading_drift_k=(*self.READING_DRIFT_K, 0.0),
+            reading_recovery_seconds=self.THERMOSTAT_RECOVERY_SECONDS,
+            observation_per_step=True,
+        )
+
+        return estimates, water_rows
 
     def _water_reading(
         self,
@@ -3118,12 +3220,13 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
 
         return np.where(settled, water, np.nan), rows
 
-    def _fit_screed(self, df: pd.DataFrame) -> tuple[float, float]:
-        """(screed J/K, its conductance down to the slabs W/K) from the
+    def _fit_screed(self, df: pd.DataFrame) -> tuple[float, float, float]:
+        """(screed J/K, its conductance down to the slabs W/K, the pipes' UA
+        to it W/K) from the
         floor's runs in a prepared frame, either mode: what the rooms alone
         hardly show - a layer that passes the heat on within the hour - the
         water sees in full, as a run's heat falling as it warms (see
-        physics.zone_state_space). (0, 0) without a model to estimate the
+        physics.zone_state_space). (0, 0, 0) without a model to estimate the
         slabs by, or too few runs.
 
         Each run followed from its start with the screed where the slab below
@@ -3138,8 +3241,17 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         physics.floor_loops_conductance_w_per_k), so a run through fewer
         loops heats less of the screed, from water that cools less along
         them. Scored on the heat where the compressor had settled. The
-        pipes' UA is the floor circuit's to identify (see features.floor),
-        against the screed this fixes. Bounded per m2 of floor (see
+        pipes' UA it comes with is the floor circuit's too (see
+        features.floor): read this way, from each run's start, it is the
+        conductance a plan follows the floor by. Against the rooms' estimate
+        of the screed at each step instead, the floor circuit read 1550 W/K,
+        this 1390-1460: a plan following the floor from each run's start at
+        the measured supply put the floor's heat 209 W off a run (+153 W) by
+        the one, 144 W (+29 W) by the other, better in 41 of 52 runs, and
+        the living room from every second hour 0.080 against 0.076 K over the
+        6 h ahead, 0.153 against 0.146 over the 6 after (walk-forward, each
+        week 29 Oct - 13 Dec 2026 on fits before it). Bounded per m2 of
+        floor (see
         MIN_SCREED_J_PER_M2_K) and below the slabs' whole capacity, which
         holds it.
         """
@@ -3150,7 +3262,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         model = self.model
 
         if model is None:
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
 
         # Both floors as one, weighted by the water under each: the heated
         # part of the floor, which takes the open share of the circuit's
@@ -3187,7 +3299,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         runs = [run for _, run in frame.groupby("run") if len(run) >= 3]
 
         if len(runs) < self.MIN_SCREED_RUNS:
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
 
         floor_m2 = sum(self.room_areas_m2)
         dt_s = float(df["dt_seconds"].median())
@@ -3287,8 +3399,9 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         )
         pipes, capacity, down = map(float, np.exp(fit.x))
         logger.info(
-            "Building thermal calibration: screed %.1f MJ/K (%.0f kJ/m2K) on to "
-            "the slabs at %.0f W/K, the pipes to it at UA %.0f W/K, over %d runs",
+            "Building thermal calibration: a screed of %.1f MJ/K (%.0f kJ/m2K) on "
+            "to the slabs at %.0f W/K, the pipes to it at UA %.0f W/K, over %d "
+            "runs (one per first-round fit, see calibrate)",
             capacity / 1e6,
             capacity / floor_m2 / 1e3,
             down,
@@ -3296,7 +3409,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             len(runs),
         )
 
-        return capacity, down
+        return capacity, down, pipes
 
     @staticmethod
     def _layered_screed_heat(
@@ -3433,7 +3546,8 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         shut against the sun.
 
         Who is home is taken the same way, the median on that weekday at that
-        time of day over `habits`, not the last reading carried on - an
+        time of day over `habits`, over their PRESENCE_HABIT_DAYS, not the
+        last reading carried on - an
         evening at home put everyone in all the next day - nor the frame's day
         or two, whose weekdays a weekend morning was forecast from. Over 226
         forecasts (21 Aug - 16 Oct 2026, issued 7, 12, 18 and 22 h, 30 h
@@ -3545,11 +3659,13 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             [local[~known].map(lambda t: t.weekday()), quarter[~known]]
         )
 
-        def usual(values, last):
+        def usual(values, last, days):
+            recent = history.index >= now - timedelta(days=days)
             # A copy: the shutters' is written into below, and pandas 3 hands
             # out read-only views.
             return (
-                values.groupby(habit)
+                values[recent]
+                .groupby([key[recent] for key in habit])
                 .median()
                 .reindex(ahead)
                 .fillna(last)
@@ -3565,7 +3681,9 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
                 .iloc[-1]
             )
             forecast = usual(
-                history[columns].apply(pd.to_numeric, errors="coerce"), last
+                history[columns].apply(pd.to_numeric, errors="coerce"),
+                last,
+                self.HABIT_HISTORY_DAYS,
             )
             today = (
                 local[~known].map(lambda t: t.date()) == local[known].iloc[-1].date()
@@ -3585,6 +3703,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             prepared.loc[~known, "occupants"] = usual(
                 self._occupants(history).where(reported),
                 prepared.loc[known, "occupants"].iloc[-1],
+                self.PRESENCE_HABIT_DAYS,
             )
 
         if baseload_w is not None:
@@ -3604,37 +3723,12 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         # the floor through the pipes the plan delivers it by (pipe_ua_w_per_k,
         # see features.floor) says how warm the screed's pipe half is (see
         # _water_reading) - the plan starts from it.
-        known_rows = prepared.iloc[: last + 1]
-        water, water_rows = self._water_reading(model, known_rows, pipe_ua_w_per_k)
-        observation = np.concatenate(
-            [
-                np.broadcast_to(
-                    zone_observations(model), (last + 1, 2, zone_size(model))
-                ),
-                water_rows[:, None, :],
-            ],
-            axis=1,
-        )
-        estimates = kalman_states(
-            a,
-            b,
-            np.column_stack(
-                [known_rows[["T_living", "T_rest"]].to_numpy(dtype=float), water]
-            ),
+        estimates, _ = self.read_with_water(
+            model,
+            prepared.iloc[: last + 1],
             inputs[: last + 1],
-            dt_seconds[: last + 1],
-            self.PROCESS_NOISE_W,
-            (
-                self.SENSOR_RESOLUTION_K**2 / 12.0,
-                self.SENSOR_RESOLUTION_K**2 / 12.0,
-                self.WATER_READING_K**2,
-            ),
-            observation,
-            self.DISTURBANCE_INPUTS,
             _window(schedule, 0, last + 1),
-            reading_drift_k=(*self.READING_DRIFT_K, 0.0),
-            reading_recovery_seconds=self.THERMOSTAT_RECOVERY_SECONDS,
-            observation_per_step=True,
+            pipe_ua_w_per_k,
         )
 
         # Nothing is delivered to the zone: this is what happens if the heat
@@ -3720,7 +3814,8 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
 
     def habit_dataset(self) -> DatasetDefinition:
         """The shutters and who is home alone, over the weeks forecast() takes
-        their habit from (see HABIT_HISTORY_DAYS) - a few series, where the
+        their habit from (see HABIT_HISTORY_DAYS, PRESENCE_HABIT_DAYS) - a few
+        series, where the
         whole zone frame would load weeks of weather snapshots with them.
         After dataset(), which names them."""
 
@@ -3782,7 +3877,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             raise ValueError(
                 "building.south_glazing: extensions belong to one glazing, the "
                 "thermostat's room's - the shade model has one opening between "
-                "two walls, and the rest's glazing looks over them."
+                "two walls, and the rest's glazing, upstairs, looks over them."
             )
 
         # The glazing floor to ceiling (see SouthGlazing.extensions).

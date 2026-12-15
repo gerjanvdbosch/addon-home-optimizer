@@ -406,8 +406,9 @@ class BuildingConfig(BaseModel):
     dhw_after_cooling: bool = Field(default=True)
     # The thermal resistance of the thermostat's room's floor, from its slab
     # to the crawl space or ground below it (m2K/W): the floor's insulation.
-    # The default is the Dutch building code's minimum for a new house (2015
-    # on). None is no floor on the ground under that room (an upper flat).
+    # The default is the Dutch building code's minimum for a new house from
+    # 2021 (BENG); 3.5 from 2015. None is no floor on the ground under that
+    # room (an upper flat).
     ground_floor_rc: float | None = Field(default=3.7, gt=0.0)
 
     def comfort(self, cooling: bool) -> tuple[list[tuple[time, float]], ...] | None:

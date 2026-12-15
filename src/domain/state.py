@@ -210,6 +210,8 @@ class Plan(BaseModel):
     made: datetime
     times: list[datetime]
     result: MPCResult
+    # What the program planned it on (see Optimization.plan_basis).
+    basis: str = ""
 
     @field_validator("result", mode="before")
     @classmethod

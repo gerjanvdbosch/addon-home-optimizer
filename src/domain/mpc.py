@@ -82,8 +82,12 @@ class MPCConfig:
     # with the optimal plan already found but not yet proven (replayed: proven
     # in 6.8 s here); on 14 Nov at 60 s still at the program's root (36 s
     # here, 29 of them its first branching), publishing about the previous
-    # plan. The whole solve's, within the five minutes between jobs.
-    solve_time_limit_s: float = 120.0
+    # plan. 180 since the program plans only once an hour or so, the plan
+    # carried on in between (see Optimization.program_due): at 120 every
+    # morning's solve was cut off, up to 15 ct dearer (replays of six mornings,
+    # 18 Dec 2026: 2 ct cheaper on average). The whole solve's, what follows
+    # the limit included within the five minutes between jobs.
+    solve_time_limit_s: float = 180.0
     # The most the solve's starting point may take (s; see
     # MPCOptimizer._warm_start): with all but the first step's decisions
     # fixed it took 0.2 s on real data, where the whole solve took 10 s - a
@@ -370,3 +374,6 @@ class MPCResult:
     # could still change it (K, the zone's slack): more heat than the plan
     # gives would have held it.
     zone_below_band_k: float = 0.0
+    # The same of the tank, below its target by more than the band it is given
+    # (K, see MPCConfig.tank_target_band_k).
+    tank_below_band_k: float = 0.0

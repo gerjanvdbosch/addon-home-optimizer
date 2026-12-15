@@ -4,8 +4,8 @@ Guidelines for coding agents in this repository.
 
 ## Core Principles
 
-* Build **physically correct models** with a clear, simple, and maintainable
-  architecture.
+* Build **physically correct, durable models** with a clear, simple, and maintainable
+  architecture; no shortcuts.
 * Write **as little code as practically possible**, without compromising correctness,
   clarity, or architecture.
 * Where possible, choose a simple and efficient solution over additional abstractions or
@@ -27,6 +27,8 @@ Guidelines for coding agents in this repository.
 * Limits (least heat, minimum supply, runtimes) must hold in all weather, warm and cold.
 * In auto-adaptive mode, run at least power, where the heat pump is most efficient;
   more only where solar surplus or a cheap hour outweighs the efficiency loss.
+* One heat pump, one model: share physics and parameters across heating, DHW and cooling,
+  so a term is built once; a mode gets its own only where data shows it differs.
 
 ### Boiler
 
@@ -56,6 +58,8 @@ Guidelines for coding agents in this repository.
 * The discrete implementation must retain the same physical meaning as the continuous
   formulation.
 * Fit only what the data identifies; otherwise hold it (e.g. at zero), never force it.
+* Fit constant physical parameters on all available data (every season); use a shorter
+  window only where walk-forward shows the quantity drifts.
 * No fixed clock hours for household habits; fit or measure them.
 
 ## Optimization
@@ -68,7 +72,8 @@ Guidelines for coding agents in this repository.
 ## Validation
 
 * Test new or modified models walk-forward on independent data, over the horizon the
-  plan relies on (not only the fit window); a new term must beat the simpler model there.
+  plan relies on (not only the fit window); a new term must beat the simpler model
+  there.
 * Check not only the fit but also physical plausibility, conservation laws, and edge
   cases.
 * A better fit is not evidence of a better physical model.

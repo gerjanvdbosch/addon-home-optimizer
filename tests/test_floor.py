@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -123,6 +124,21 @@ def test_a_run_through_part_of_the_loops_takes_their_share_of_the_pipes():
     assert 0.5 * every_loop < half_open < every_loop
 
 
+def test_the_pipes_are_the_ones_the_building_read_with_its_screed():
+    """One water, one floor: where the building read its screed off the
+    runs, the pipes' UA it read with it is the circuit's - not a second one
+    fitted against the rooms' estimate of the screed."""
+
+    identifier = _identifier()
+    identifier.building.model = SimpleNamespace(screed_pipe_ua_w_per_k=1400.0)
+    model = identifier.fit(_runs([8, 12, 16], np.random.default_rng(3)))
+
+    assert model.pipe_ua_w_per_k == 1400.0
+    assert model.conductance_w_per_k == pytest.approx(
+        floor_circuit_conductance_w_per_k(model)
+    )
+
+
 def test_cooling_fit_reads_runs_that_take_heat_from_the_floor():
     """Cooling runs mirror heating ones: supply below the mass, heat negative.
     The same floor comes out; the supply flat at the runs' mean, the plan's
@@ -163,3 +179,46 @@ def test_the_water_implies_the_conductance_it_was_given_either_way():
 
     assert conductance[:2] == pytest.approx([1100.0, 1100.0])
     assert np.isnan(conductance[2])
+
+
+def test_a_run_is_followed_as_its_floor_warms():
+    """Validation follows a run as a plan does: from the building's estimate
+    at its start, the heat measured until the compressor settled, then G
+    (supply - floor) - the floor warmed by the heat it took, so the heat
+    falls. Each run starts again from the estimate at its own start."""
+
+    capacity, conductance, dt = 5.0e6, 800.0, 900.0
+    a_steps = np.ones((5, 1, 1))
+    b_steps = np.zeros((5, 1, 10))
+    b_steps[:, 0, 4] = dt / capacity
+    rows = pd.DataFrame(
+        {
+            "run": [1, 1, 1, 1, 2, 2],
+            "T_supply": 30.0,
+            "Q_floor_w": 500.0,
+            "settled": [False, True, True, True, False, True],
+        }
+    )
+    states = np.full((6, 1), 20.0)
+    states[4] = 22.0
+
+    heat = FloorCircuitIdentifier._follow_runs(
+        rows,
+        states,
+        np.ones((6, 1)),
+        a_steps,
+        b_steps,
+        np.zeros((6, 10)),
+        np.full(6, conductance),
+        np.full(6, 0.5),
+        0.5,
+    )
+
+    floor, expected = 20.0 + 500.0 * dt / capacity, [500.0]
+    for _ in range(3):
+        expected.append(conductance * (30.0 - floor))
+        floor += expected[-1] * dt / capacity
+    expected += [500.0, conductance * (30.0 - 22.0 - 500.0 * dt / capacity)]
+
+    assert heat == pytest.approx(expected)
+    assert heat[1] > heat[2] > heat[3]

@@ -36,12 +36,12 @@ class UpdateConfig(BaseModel): ...
 
 class CalibrateConfig(BaseModel):
     target: IdentificationType | None = Field(default=None)
-    days: int = Field(default=90)
+    days: int = Field(default=365)
 
 
 class ValidateConfig(BaseModel):
     target: IdentificationType | None = Field(default=None)
-    days: int = Field(default=90)
+    days: int = Field(default=365)
     # Anchors the `days`-long window to this instant instead of "now" - so
     # repeated validations (e.g. checking a model change, or the solar bias
     # identifier's own multi-window pooling) evaluate the exact same

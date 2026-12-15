@@ -770,8 +770,8 @@ def horizon_visible_fraction(
     horizon_east_deg: float,
     horizon_west_deg: float,
 ) -> np.ndarray:
-    """Share of the direct sun that clears the obstructions in front of a
-    ground-floor glazing - the houses or trees across the street - which hide
+    """Share of the direct sun that clears the obstructions in front of the
+    glazing - the houses or trees across the street - which hide
     the sky up to horizon_east_deg above the horizon with the sun east of the
     facade's normal, the morning, and up to horizon_west_deg west of it (see
     BuildingThermalModel.horizon_east_deg). The diffuse sky they hide is a

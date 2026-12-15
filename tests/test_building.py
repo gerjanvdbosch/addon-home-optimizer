@@ -222,8 +222,8 @@ class _ShutWindows(BuildingThermalIdentifier):
     a screed, and no water side to show one: each run's heat is constant at
     a constant supply, which no floor - screed or none - gives."""
 
-    def _fit_screed(self, df: pd.DataFrame) -> tuple[float, float]:
-        return 0.0, 0.0
+    def _fit_screed(self, df: pd.DataFrame) -> tuple[float, float, float]:
+        return 0.0, 0.0, 0.0
 
     def _bounds(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         lower, initial, upper = super()._bounds()
@@ -344,11 +344,11 @@ def _calibrated():
 
 
 def test_calibrate_fits_the_screed_against_its_own_fit_without_one(monkeypatch):
-    """The screed is read off the slabs of a fit without one, made from the
-    same data - never off the saved model's - so how often calibration has
-    run does not change the model."""
+    """The screed is read off the slabs of fits without one, the first
+    round's two, made from the same data - never off the saved model's - so
+    how often calibration has run does not change the model."""
 
-    screed = (6.0e6, 1900.0)
+    screed = (6.0e6, 1900.0, 1400.0)
     fitted_against = []
 
     def fit_screed(self, df):
@@ -361,11 +361,15 @@ def test_calibrate_fits_the_screed_against_its_own_fit_without_one(monkeypatch):
 
     first = identifier.calibrate(df.copy())
 
-    assert fitted_against == [0.0]
-    assert (first.screed_capacity_j_per_k, first.screed_to_slab_w_per_k) == screed
+    assert fitted_against == [0.0, 0.0]
+    assert (
+        first.screed_capacity_j_per_k,
+        first.screed_to_slab_w_per_k,
+        first.screed_pipe_ua_w_per_k,
+    ) == screed
 
     assert vars(identifier.calibrate(df.copy())) == pytest.approx(vars(first))
-    assert fitted_against == [0.0, 0.0]
+    assert fitted_against == [0.0] * 4
 
 
 def test_calibrate_recovers_known_parameters():
@@ -1375,6 +1379,43 @@ def test_forecast_presence_follows_its_weekday_habit():
     )
 
 
+def test_forecast_presence_takes_its_habit_over_six_weeks():
+    """A tracker out for three weeks leaves who is home its weekday from the
+    weeks before: the habit reaches back PRESENCE_HABIT_DAYS, past the
+    shutters' three weeks."""
+
+    identifier, df, now = _calibrated()
+    weeks = pd.date_range(
+        now - timedelta(days=identifier.PRESENCE_HABIT_DAYS), now, freq="15min"
+    )
+    weekday = np.array([to_local_time(t).weekday() for t in weeks])
+    # Nothing reported over the last three weeks.
+    out = weeks >= now - timedelta(days=identifier.HABIT_HISTORY_DAYS)
+
+    def forecast(home: np.ndarray) -> pd.DataFrame:
+        history = pd.DataFrame(
+            {
+                "time": weeks,
+                "shutter_0": 0.0,
+                "presence_0": np.where(out, None, np.where(home, "home", "not_home")),
+            }
+        )
+        return identifier.forecast(df, now, habits=history)
+
+    away = forecast(np.zeros(len(weeks), dtype=bool))
+    habit = forecast(weekday == to_local_time(now).weekday())
+    ahead = habit.index > now
+    today = np.array(
+        [to_local_time(t).date() == to_local_time(now).date() for t in habit.index]
+    )
+
+    np.testing.assert_allclose(
+        habit.loc[ahead & today, "internal_gain_w"]
+        - away.loc[ahead & today, "internal_gain_w"],
+        Q_PERSON_SENSIBLE_W,
+    )
+
+
 def test_forecast_takes_the_sky_ahead_from_the_pv_forecast():
     """The array is the facade's sun meter ahead as it is behind: forecast to
     give twice what it gives at Open-Meteo's irradiance on its plane, it puts
@@ -1408,7 +1449,9 @@ def test_forecast_takes_the_sky_ahead_from_the_pv_forecast():
     ).to_numpy()
 
     assert lit.any()
-    # The sun with the occupants' heat in the room's air added back.
+    # The sun with the occupants' heat in the room's air added back: twice,
+    # but for the extra beam the side walls take off a sun low along the
+    # facade (0.14% on late afternoons).
     np.testing.assert_allclose(
         sunnier.loc[lit, ["living_gain_w", "living_air_gain_w", "living_sun_w"]].sum(
             axis=1
@@ -1417,7 +1460,7 @@ def test_forecast_takes_the_sky_ahead_from_the_pv_forecast():
         * plain.loc[lit, ["living_gain_w", "living_air_gain_w", "living_sun_w"]].sum(
             axis=1
         ),
-        rtol=1e-4,
+        rtol=2e-3,
     )
 
 
@@ -1915,12 +1958,13 @@ def test_the_screed_is_read_off_how_runs_fall_off():
     states = np.zeros((len(slabs), 4))
     states[:, 2] = states[:, 3] = slabs
     identifier._filtered = lambda model, df: states
-    fitted, fitted_down = BuildingThermalIdentifier._fit_screed(
+    fitted, fitted_down, fitted_pipes = BuildingThermalIdentifier._fit_screed(
         identifier, pd.DataFrame(rows)
     )
 
     assert fitted == pytest.approx(capacity, rel=0.15)
     assert fitted_down == pytest.approx(down, rel=0.15)
+    assert fitted_pipes == pytest.approx(pipes, rel=0.05)
 
 
 def test_a_schedule_is_exact_at_whole_values_and_linear_between():
@@ -2226,10 +2270,82 @@ def test_the_obstructions_across_hide_the_low_sun_on_their_side():
     assert visible == pytest.approx([0.0, 0.5, 1.0, 0.993, 0.993], abs=1e-3)
 
 
+def test_the_obstructions_across_hide_the_low_sun_upstairs_too():
+    """Both floors look out at the same houses across: below their horizon no
+    direct sun reaches the rest's glazing either. The extensions beside the
+    ground floor shade only its glass - upstairs looks over them."""
+
+    identifier = _identifier()
+    prepared = identifier.prepare(_raw_frame())
+    open_ = prepared["open_rest"].to_numpy(dtype=float)
+    diffuse = (
+        prepared["I_facade_w_per_m2"] - prepared["I_facade_direct_w_per_m2"]
+    ).to_numpy(dtype=float)
+    lit = prepared["I_facade_direct_w_per_m2"].to_numpy(dtype=float) > 50.0
+    open_sky = replace(TRUE_MODEL, horizon_east_deg=0.0, horizon_west_deg=0.0)
+
+    walled = replace(
+        open_sky, extension_east_depth_ratio=4.0, extension_west_depth_ratio=4.0
+    )
+    hidden = replace(open_sky, horizon_east_deg=90.0, horizon_west_deg=90.0)
+    rest_sun = {
+        name: identifier._inputs(model, prepared)[:, 8]
+        for name, model in (("open", open_sky), ("walled", walled), ("hidden", hidden))
+    }
+
+    assert lit.any()
+    assert rest_sun["walled"] == pytest.approx(rest_sun["open"])
+    assert rest_sun["hidden"] == pytest.approx(
+        solar_gain_w(TRUE_MODEL.a_eff_rest_m2, open_, diffuse)
+    )
+    assert (rest_sun["hidden"][lit] < rest_sun["open"][lit]).all()
+
+
+def test_a_shut_shutter_upstairs_takes_its_sun_from_behind_the_horizon_too():
+    """A shutter upstairs shuts its glass: the rest's open sun is gone, and
+    the share a shut shutter passes on is of the sun that clears the houses
+    across - the shutter hangs where the glass is."""
+
+    identifier = _identifier()
+    identifier.shutter_areas_m2 = [*identifier.shutter_areas_m2, 4.0]
+    identifier.shutter_columns = [*identifier.shutter_columns, "shutter_1"]
+    identifier.shutter_in_thermostat_room = [True, False]
+    identifier.shutter_closed_positions = [0.0, 0.0]
+    frame = _raw_frame()
+    frame["shutter_1"] = 0.0
+    prepared = identifier.prepare(frame)
+    lit = prepared["I_facade_direct_w_per_m2"].to_numpy(dtype=float) > 50.0
+    open_sky = replace(
+        TRUE_MODEL,
+        horizon_east_deg=0.0,
+        horizon_west_deg=0.0,
+        closed_shutter_gain_fraction=0.2,
+    )
+    hidden = replace(open_sky, horizon_east_deg=90.0, horizon_west_deg=90.0)
+    open_in, hidden_in = (
+        identifier._inputs(model, prepared) for model in (open_sky, hidden)
+    )
+    elevation, from_normal = (
+        prepared[c].to_numpy(dtype=float)
+        for c in ("sun_elevation_deg", "sun_from_normal_deg")
+    )
+    hidden_beam = prepared["I_facade_direct_w_per_m2"].to_numpy(dtype=float) * (
+        horizon_visible_fraction(elevation, from_normal, 0.0, 0.0)
+        - horizon_visible_fraction(elevation, from_normal, 90.0, 90.0)
+    )
+
+    assert (prepared["open_rest"] == 0.0).all()
+    assert open_in[:, 8] == pytest.approx(0.0)
+    assert open_in[:, 3] - hidden_in[:, 3] == pytest.approx(
+        solar_gain_w(TRUE_MODEL.a_eff_rest_m2, 0.2, hidden_beam)
+    )
+    assert (hidden_in[lit, 3] < open_in[lit, 3]).all()
+
+
 def test_a_horizon_is_found_where_no_single_day_sets_it():
     """A row of houses east across the street, on every low morning of the
     synthetic house, is found; the open west, and the east too once all but
-    one morning's sun is kept off the glass, stay open."""
+    one morning's direct sun is kept off both floors' glass, stay open."""
 
     true_model = replace(TRUE_MODEL, horizon_east_deg=16.0)
     identifier = _identifier()
@@ -2256,9 +2372,11 @@ def test_a_horizon_is_found_where_no_single_day_sets_it():
     assert abs(east - 16.0) <= step
     assert west == 0.0
 
-    # One morning's low sun left on the open glass: that day alone shows it.
+    # One morning's low sun left on the glass: that day alone shows it. The
+    # rest's glass has no shutter, so the other mornings are overcast.
     morning = (raw["target_time"].dt.hour < 9) & (raw["target_time"].dt.day != 3)
     raw.loc[morning, identifier.shutter_columns] = 0.0
+    raw.loc[morning, "direct_radiation"] = 0.0
     assert scan(raw) == (0.0, 0.0)
 
 

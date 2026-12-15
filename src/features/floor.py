@@ -33,6 +33,7 @@ same 234 W on the runs left out with every loop open, the flow there
 hardly varying (18.0 +- 0.1 L/min).
 """
 
+import copy
 import logging
 from dataclasses import replace
 from pathlib import Path
@@ -44,10 +45,14 @@ from scipy.optimize import least_squares
 
 from domain.config import Config, HeatPumpStates
 from domain.dataset import DatasetDefinition
+from domain.dynamics import discrete_steps
 from domain.models import FloorCircuitModel
 from domain.physics import (
     floor_circuit_conductance_w_per_k,
+    floor_heat_moved_w,
+    floor_living_fraction,
     floor_pipe_conductance_w_per_k,
+    zone_state_space,
 )
 from features.boiler import defrost_active
 from features.building import BuildingThermalIdentifier
@@ -187,8 +192,9 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
         temperature difference. It covers both the pipes warming the screed
         and the water cooling on its way through them: G = m_dot c_p (1 -
         exp(-open UA / (m_dot c_p))) (see
-        physics.floor_circuit_conductance_w_per_k), UA fitted at each
-        reading's open share and flow.
+        physics.floor_circuit_conductance_w_per_k): the UA the building read
+        with its screed, or without one fitted at each reading's open share
+        and flow.
         """
 
         settled = rows[rows["settled"] & (self.sign * rows["Q_floor_w"] > 0.0)]
@@ -215,6 +221,16 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
             ),
         )
 
+        # The pipes' UA the building read off the runs with its screed, the
+        # one water to the one floor (see BuildingThermalModel.
+        # screed_pipe_ua_w_per_k): against the rooms' estimate of the screed,
+        # which lags a run's own, it came out 6-11% higher, and a plan
+        # following the floor put a run's heat 153 W high on average.
+        building = self.building.model
+        model.pipe_ua_w_per_k = (
+            building.screed_pipe_ua_w_per_k if building is not None else 0.0
+        )
+
         def residuals(ua: np.ndarray) -> np.ndarray:
             conductance = floor_circuit_conductance_w_per_k(
                 replace(model, pipe_ua_w_per_k=float(ua[0])), open_, flow
@@ -223,11 +239,16 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
             # In kW, so the residuals sit near 1.
             return (conductance * lift - heat) / 1000.0
 
-        # From the conductance by area alone, which UA is never below: the
-        # water cooling along the pipes only takes from it.
-        by_area = float(np.dot(open_ * lift, heat) / np.dot(open_ * lift, open_ * lift))
-        fit = least_squares(residuals, [by_area], bounds=(0.0, np.inf))
-        model.pipe_ua_w_per_k = float(fit.x[0])
+        # Without a screed, against the slabs: from the conductance by area
+        # alone, which UA is never below - the water cooling along the pipes
+        # only takes from it.
+        if not model.pipe_ua_w_per_k:
+            by_area = float(
+                np.dot(open_ * lift, heat) / np.dot(open_ * lift, open_ * lift)
+            )
+            fit = least_squares(residuals, [by_area], bounds=(0.0, np.inf))
+            model.pipe_ua_w_per_k = float(fit.x[0])
+
         model.conductance_w_per_k = float(floor_circuit_conductance_w_per_k(model))
 
         return model
@@ -262,36 +283,82 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
         return self.model
 
     def validate(self, df: pd.DataFrame) -> dict[str, float]:
-        """How well the model predicts the heat delivered on runs it was not
-        fitted on: Q = G (supply - mass) at the supply the heat pump ran,
-        since the plan chooses the supply itself wherever its mode has a COP
-        model (see MPCOptimizer._add_space_heating). The heating curve is
-        scored on its own, as the supply it predicts: through the heat it
-        mixed the curve's miss into G's (real data, Oct 2026: the heat pump's
-        own room-led flow control, not the outdoor temperature, set the
-        supply, 642 W off through the curve against 256 W through G)."""
+        """How well the model predicts the heat of runs it was not fitted on,
+        the way a plan does (see MPCOptimizer._add_space_heating): each run
+        from the building's estimate at its start, read off the thermometers
+        and the water up to it (see BuildingThermalIdentifier.read_with_water),
+        then followed under Q = G (supply - floor) at the supply the heat pump
+        ran, the floor warming by the heat it takes (see _follow_runs). Scored
+        where the compressor had settled. The building it follows them by is
+        fitted anew on what came before them, as each night's calibration is
+        on what came before the next day's: fitted on these runs too, it tuned
+        its slow store to them and read their heat low (real data to 14 Dec
+        2026, 19 heating runs held out: 300 W off, +50 W, refitted before
+        them; 354 W, -244 W fitted on them; a plan refitted each midnight,
+        9 Nov - 13 Dec, 131 W, +12 W on the next day's runs). Against the
+        rooms' estimate of the floor at each step, which lags a run's own and
+        is not what a plan has, the same runs read 436 W, -370 W. The
+        heating curve is scored on its own, as the supply it predicts: through
+        the heat it mixed the curve's miss into G's (real data, Oct 2026: the
+        heat pump's own room-led flow control, not the outdoor temperature,
+        set the supply, 642 W off through the curve against 256 W through G)."""
 
         model = self.get_model()
         rows = self.runs(df)
-        test = rows[
-            self._in_test(rows)
-            & rows["settled"]
-            & (self.sign * rows["Q_floor_w"] > 0.0)
-        ]
+        test = rows[self._in_test(rows)]
+        scored = (test["settled"] & (self.sign * test["Q_floor_w"] > 0.0)).to_numpy()
 
-        if test.empty:
+        if not scored.any():
             raise ValueError(
                 "No settled run held out to validate on - the model is "
                 "fitted on every run there is."
             )
 
+        # The building as a plan has it: fitted on what came before the runs
+        # it follows, as each night's calibration is on what came before the
+        # next day's - and its screed's pipes with it. Fitted on these runs
+        # too, its slow store was tuned to them.
+        identifier = copy.deepcopy(self.building)
+        building = identifier.calibrate(
+            df[
+                pd.to_datetime(df["target_time"], utc=True) < test["time"].min()
+            ].reset_index(drop=True)
+        )
+
+        if building.screed_pipe_ua_w_per_k:
+            model = replace(model, pipe_ua_w_per_k=building.screed_pipe_ua_w_per_k)
+
+        prepared = identifier.prepare(df).reset_index(drop=True)
+        inputs = identifier._inputs(building, prepared)
+        schedule = identifier._schedule(building, prepared)
+        states, against = identifier.read_with_water(
+            building, prepared, inputs, schedule, model.pipe_ua_w_per_k
+        )
+        heat = self._follow_runs(
+            test,
+            states,
+            against,
+            *discrete_steps(
+                *zone_state_space(building),
+                prepared["dt_seconds"].to_numpy(dtype=float),
+                schedule,
+            ),
+            inputs,
+            floor_circuit_conductance_w_per_k(
+                model,
+                test["open"].to_numpy(dtype=float),
+                test["floor_flow_lpm"].to_numpy(dtype=float),
+            ),
+            floor_living_fraction(
+                test["floor_open_living"],
+                test["floor_open_rest"],
+                building.living_area_fraction,
+            ),
+            building.living_area_fraction,
+        )
+        test = test[scored]
         supply = test["T_supply"].to_numpy(dtype=float)
-        predicted = floor_circuit_conductance_w_per_k(
-            model,
-            test["open"].to_numpy(dtype=float),
-            test["floor_flow_lpm"].to_numpy(dtype=float),
-        ) * (supply - test["T_mass"].to_numpy(dtype=float))
-        error = predicted - test["Q_floor_w"].to_numpy(dtype=float)
+        error = heat[scored] - test["Q_floor_w"].to_numpy(dtype=float)
         supply_error = model.supply_c(test["T_out"].to_numpy(dtype=float)) - supply
 
         metrics = {
@@ -318,6 +385,49 @@ class FloorCircuitIdentifier(SystemIdentifier[FloorCircuitModel]):
         )
 
         return metrics
+
+    @staticmethod
+    def _follow_runs(
+        rows: pd.DataFrame,
+        states: np.ndarray,
+        against: np.ndarray,
+        a_steps: np.ndarray,
+        b_steps: np.ndarray,
+        inputs: np.ndarray,
+        conductance: np.ndarray,
+        living: np.ndarray,
+        living_area_fraction: float,
+    ) -> np.ndarray:
+        """The heat (W) each reading of `rows` (see runs) takes as a plan
+        follows its run: from the building's `states` at the run's first
+        reading, the zone stepped on (a_steps, b_steps: from each row into
+        the next; its `inputs` there) with the floor's heat Q = G (supply -
+        floor), G `conductance`, the floor the states' row `against` - the
+        heat measured until the compressor settled, which a plan takes from
+        its own start. States and steps are indexed by the rows' positions
+        in the building's prepared frame; living the share of the water
+        under the living room (see physics.floor_living_fraction)."""
+
+        supply = rows["T_supply"].to_numpy(dtype=float)
+        measured = rows["Q_floor_w"].to_numpy(dtype=float)
+        settled = rows["settled"].to_numpy(dtype=bool)
+        first = rows["run"].ne(rows["run"].shift()).to_numpy()
+        heat = np.empty(len(rows))
+
+        for i, k in enumerate(rows.index):
+            if first[i]:
+                state = states[k]
+
+            followed = conductance[i] * (supply[i] - against[k] @ state)
+            heat[i] = followed if settled[i] and np.isfinite(followed) else measured[i]
+
+            if k < len(a_steps):
+                drive = inputs[k].copy()
+                drive[4] = heat[i]
+                drive[5] = floor_heat_moved_w(heat[i], living[i], living_area_fraction)
+                state = a_steps[k] @ state + b_steps[k] @ drive
+
+        return heat
 
     def _pipe_conductance(self, rows: pd.DataFrame) -> dict[str, float]:
         """The building model's mass checked against the return, the one sensor

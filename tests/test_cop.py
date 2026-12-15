@@ -171,33 +171,55 @@ def test_q_th_fit_recovers_the_rise_with_outdoor_temperature():
     assert per_outdoor == pytest.approx(140.0)
 
 
-def test_q_th_line_fit_ignores_compressor_start_up_readings():
+def _held_speed_fit(df: pd.DataFrame) -> tuple[float, float, float]:
+    """_fit_q_th_line on the readings each at the speed it held, given at 58
+    Hz - as calibrate() fits it."""
+
+    return HeatPumpCOPIdentifier(key="dhw")._fit_q_th_line(
+        df,
+        dataclasses.replace(TRUE_COP_MODEL, reference_speed_hz=58.0),
+        df["compressor_frequency"],
+    )
+
+
+def _proportional_rows(T_supply, frequency_hz: float) -> pd.DataFrame:
+    """_power_rows moving 6500 W at 58 Hz, in proportion to the speed each
+    reading holds."""
+
+    rows = _power_rows(T_supply, 0.0, frequency_hz=frequency_hz)
+    heat_w = 6500.0 * rows["compressor_frequency"] / 58.0
+    rows["P_el"] = heat_w / TRUE_COP_MODEL.clamped_cop(10.0, rows["T_supply"])
+
+    return rows
+
+
+def test_q_th_line_fit_reads_compressor_start_up_readings_at_their_speed():
     """Regression test for a real finding: low start-up readings (compressor
     still ramping up) dragged the planned Q_th down and planned DHW power ~20%
-    below real."""
+    below real. Its power follows the speed at once: read at the speed each
+    reading held, they are the line's."""
 
-    running = _power_rows(np.linspace(35.0, 60.0, 50), 6500.0)
-    start_up = _power_rows(np.linspace(20.0, 34.0, 30), 2000.0, frequency_hz=45.0)
-    df = pd.concat([start_up, running], ignore_index=True)
-
-    identifier = HeatPumpCOPIdentifier(key="dhw")
-    low, high, per_outdoor = identifier._fit_q_th_line(df, TRUE_COP_MODEL)
+    start_up = _proportional_rows(np.linspace(20.0, 34.0, 30), 45.0)
+    running = _proportional_rows(np.linspace(35.0, 60.0, 50), 58.0)
+    low, high, per_outdoor = _held_speed_fit(
+        pd.concat([start_up, running], ignore_index=True)
+    )
 
     assert low == pytest.approx(6500.0)
     assert high == pytest.approx(6500.0)
 
 
-def test_q_th_line_fit_ignores_the_compressor_modulating_down_near_its_limit():
-    """Near its limit the compressor slows down and gives less heat; those
-    readings must not flatten the line the plan uses below, whatever supply
+def test_q_th_line_fit_reads_the_compressor_modulating_down_at_its_own_speed():
+    """Near its limit the compressor slows down and gives less heat, in
+    proportion to its speed: read at the speed each reading held, those
+    readings do not flatten the line the plan uses below, whatever supply
     temperature the limit lies at."""
 
-    running = _power_rows(np.linspace(35.0, 51.0, 40), 6500.0)
-    modulating = _power_rows(np.linspace(52.0, 57.0, 20), 3000.0, frequency_hz=47.0)
-    df = pd.concat([running, modulating], ignore_index=True)
-
-    identifier = HeatPumpCOPIdentifier(key="dhw")
-    low, high, per_outdoor = identifier._fit_q_th_line(df, TRUE_COP_MODEL)
+    running = _proportional_rows(np.linspace(35.0, 51.0, 40), 58.0)
+    modulating = _proportional_rows(np.linspace(52.0, 57.0, 20), 47.0)
+    low, high, per_outdoor = _held_speed_fit(
+        pd.concat([running, modulating], ignore_index=True)
+    )
 
     assert low == pytest.approx(6500.0)
     assert high == pytest.approx(6500.0)
@@ -683,17 +705,62 @@ def test_cooling_fit_learns_its_held_speed_and_heat_off_the_water(
     )
 
 
-def test_heat_input_is_a_line_in_the_outdoor_temperature():
-    df = pd.DataFrame({"T_outdoor": [5.0, 10.0, 15.0, 20.0]})
-    df["Q_th"] = 5400.0 + 55.0 * df["T_outdoor"]
+def test_heating_and_hot_water_share_one_compressor_map(tmp_path):
+    """One compressor: the floor's runs (26-50 Hz into a 25-35 degC supply)
+    and hot water's (60-70 Hz into 40-55 degC) moved by one map, which
+    either mode's fit reads back off both - and hot water's heat at the speed
+    it holds and the supply it heats at on average."""
 
-    assert HeatPumpCOPIdentifier._fit_heat_input(df) == pytest.approx((5400.0, 55.0))
+    rng = np.random.default_rng(23)
+    line = (800.0, 80.0, 20.0, 2.0, -10.0, -0.8)
+    readings_per_run, runs = 20, 40
+    rows = []
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
+    for run in range(runs):
+        dhw = run % 2 == 1
+        T_outdoor = rng.uniform(-4.0, 12.0)
+        speed_hz = (70.0 if T_outdoor < 4.0 else 60.0) if dhw else rng.uniform(26, 50)
+        T_supply = (
+            np.linspace(40.0, 55.0, readings_per_run)
+            if dhw
+            else rng.uniform(25.0, 35.0, readings_per_run)
+        )
+        heat_w = HeatPumpCOPModel.heat_at_speed_w(line, speed_hz, T_outdoor, T_supply)
+        water_w_per_k = (RHO_WATER_KG_PER_L / 60.0) * CP_WATER_J_PER_KG_K * FLOW_LPM
+        rows.append(
+            pd.DataFrame(
+                {
+                    "time": [
+                        start + timedelta(hours=2 * run, minutes=5 * reading)
+                        for reading in range(readings_per_run)
+                    ],
+                    "T_outdoor": T_outdoor,
+                    "T_supply": T_supply,
+                    "T_return": T_supply - heat_w / water_w_per_k,
+                    "flow_lpm": FLOW_LPM,
+                    "P_el": heat_w / TRUE_COP_MODEL.cop(T_outdoor, T_supply),
+                    "state": SWW_STATE if dhw else HEATING_STATE,
+                    "compressor_frequency": speed_hz,
+                }
+            )
+        )
 
-def test_heat_input_is_flat_when_the_outdoor_temperature_does_not_vary():
-    df = pd.DataFrame({"T_outdoor": [12.0] * 3, "Q_th": [6000.0, 6200.0, 6400.0]})
+    df = pd.concat(rows, ignore_index=True)
+    df["time"] = pd.to_datetime(df["time"], utc=True)
+    heating = HeatPumpCOPIdentifier(key="heating", models_path=tmp_path).calibrate(df)
+    hot_water = HeatPumpCOPIdentifier(key="dhw").calibrate(df)
 
-    assert HeatPumpCOPIdentifier._fit_heat_input(df) == pytest.approx((6200.0, 0.0))
+    for model in (heating, hot_water):
+        assert model.speed_heat_w == pytest.approx(line, rel=1e-6)
+
+    prepared = HeatPumpCOPIdentifier(key="dhw").prepare(df)
+
+    assert hot_water.heat_supply_c == pytest.approx(prepared["T_supply"].mean())
+    assert heating.heat_supply_c < 35.0
+    assert hot_water.heat_input_w(0.0) == pytest.approx(
+        HeatPumpCOPModel.heat_at_speed_w(line, 70.0, 0.0, hot_water.heat_supply_c)
+    )
 
 
 def _start_up_rows(
@@ -937,17 +1004,25 @@ def test_heating_fit_reads_the_approach_growing_with_the_heat_at_its_own_approac
     assert model.cop(5.0, 28.0, 3000.0) > model.cop(5.0, 28.0, 5000.0)
 
 
-def test_heat_and_power_follow_the_speed_a_run_holds_at_its_outdoor_temperature():
+@pytest.mark.parametrize("turned_back_hz", [70.0, 62.0])
+def test_heat_and_power_follow_the_speed_a_run_holds_at_its_outdoor_temperature(
+    turned_back_hz,
+):
     """The outdoor unit lets the compressor run faster in cold air: 70 Hz
     below 5 degC here, 60 Hz above. Heat and power follow the speed, so one
-    line per unit of speed describes both sets of runs."""
+    line per unit of speed describes both sets of runs - at the speed a run
+    holds on average, also where it turns back from its top (62 Hz in the
+    second half of the cold runs)."""
 
     rng = np.random.default_rng(17)
     readings_per_run = 20
     runs = N // readings_per_run
     outdoor_per_run = rng.uniform(0.0, 15.0, size=runs)
     T_outdoor = np.repeat(outdoor_per_run, readings_per_run)
-    speed_hz = np.where(T_outdoor < 5.0, 70.0, 60.0)
+    turned_back = np.tile(np.arange(readings_per_run) >= 10, runs)
+    speed_hz = np.where(
+        T_outdoor < 5.0, np.where(turned_back, turned_back_hz, 70.0), 60.0
+    )
     q_th_w = speed_hz / 60.0 * (5000.0 + 100.0 * T_outdoor)
     T_supply = np.tile(np.linspace(35.0, 58.0, readings_per_run), runs)
     water_w_per_k = (RHO_WATER_KG_PER_L / 60.0) * CP_WATER_J_PER_KG_K * FLOW_LPM
@@ -976,18 +1051,20 @@ def test_heat_and_power_follow_the_speed_a_run_holds_at_its_outdoor_temperature(
     identifier = HeatPumpCOPIdentifier(key="dhw")
     model = identifier.calibrate(df)
 
+    prepared = identifier.prepare(df)
+    cold = prepared["T_outdoor"] < 5.0
+    held_hz = prepared["compressor_frequency"][cold].mean()
+
     assert model.reference_speed_hz == 60.0
-    assert model.speed_ratio(outdoor_per_run.min()) == pytest.approx(70.0 / 60.0)
+    assert model.speed_ratio(outdoor_per_run.min()) == pytest.approx(held_hz / 60.0)
     assert model.speed_ratio(outdoor_per_run.max()) == pytest.approx(1.0)
-    assert model.q_in_per_outdoor_w_per_k == pytest.approx(100.0, rel=0.01)
-    assert model.heat_input_w(2.0) == pytest.approx(70.0 / 60.0 * 5200.0, rel=0.01)
+    assert model.heat_input_w(2.0) == pytest.approx(held_hz / 60.0 * 5200.0, rel=0.01)
     assert model.heat_input_w(12.0) == pytest.approx(6200.0, rel=0.01)
 
-    prepared = identifier.prepare(df)
-
-    assert identifier._planned_power_w(model, prepared) == pytest.approx(
-        prepared["P_el"], rel=0.03
-    )
+    if turned_back_hz == 70.0:
+        assert identifier._planned_power_w(model, prepared) == pytest.approx(
+            prepared["P_el"], rel=0.03
+        )
     # Without the steps: the lines as they are.
     assert dataclasses.replace(model, speed_hz=()).speed_ratio(2.0) == 1.0
 
@@ -1049,7 +1126,8 @@ def test_heating_fit_learns_the_speed_runs_hold_past_their_start_by_outdoor(tmp_
 
     model = HeatPumpCOPIdentifier(key="heating", models_path=tmp_path).calibrate(df)
 
-    assert model.speed_heat_w == pytest.approx(line, rel=1e-6)
+    # The supply barely varies apart from the speed here: its terms held at 0.
+    assert model.speed_heat_w == pytest.approx((*line, 0.0, 0.0), rel=1e-6, abs=1e-6)
 
     def held(outdoor_c: float) -> float:
         return float(
@@ -1290,6 +1368,83 @@ def test_the_frost_share_and_defrost_rate_are_read_from_the_coil():
     assert model.defrost_rate_per_h(8.0) == 0.0
 
 
+def test_hot_water_defrosts_at_its_own_rate_and_by_its_starts():
+    """Heating runs at -4 degC defrost every 40 minutes; hot water runs from
+    rest defrost in their start-up at 6 degC, with the coil frosted after it
+    but no defrost, and not at 14 degC. Each mode its own rate past the
+    start-up - none for hot water - and hot water's starts their chance."""
+
+    water_w_per_k = (RHO_WATER_KG_PER_L / 60.0) * CP_WATER_J_PER_KG_K * FLOW_LPM
+    rows = []
+    time = pd.Timestamp("2026-11-20 06:00", tz="UTC")
+    runs = ((HEATING_STATE, -4.0, (45, 85, 125, 165, 205, 245), 255),) * 2 + (
+        (SWW_STATE, 6.0, (12,), 60),
+        (SWW_STATE, 14.0, (), 60),
+    ) * 3
+
+    for state, outdoor_c, thaws, length in runs:
+        for minute in range(length + 30):
+            on = minute < length
+            thawing = on and any(start <= minute < start + 4 for start in thaws)
+            heat_w = -2000.0 if thawing else 4000.0
+            rows.append(
+                dict(
+                    time=time,
+                    state=state if on else "Uit",
+                    P_el=1200.0 if on else 0.0,
+                    flow_lpm=FLOW_LPM if on else 0.0,
+                    T_supply=30.0 + (heat_w / water_w_per_k if on else 0.0),
+                    T_return=30.0,
+                    temperature=outdoor_c,
+                    compressor_frequency=0.0 if thawing or not on else 50.0,
+                    defrost=1.0 if thawing else 0.0,
+                    T_coil=-6.0 if outdoor_c < 10.0 else outdoor_c - 3.0,
+                )
+            )
+            time += pd.Timedelta(minutes=1)
+
+    df = pd.DataFrame(rows)
+    heating = HeatPumpCOPIdentifier(key="heating")._defrost(df)
+    dhw = HeatPumpCOPIdentifier(key="dhw")._defrost(df)
+    model = HeatPumpCOPModel(
+        0.45,
+        5.0,
+        4.0,
+        start_defrost_max=dhw.start_max,
+        start_defrost_half_outdoor_c=dhw.start_half_outdoor_c,
+        start_defrost_width_k=dhw.start_width_k,
+    )
+
+    assert heating.max_rate_per_h == pytest.approx(1.5, rel=0.05)
+    assert dhw.max_rate_per_h == 0.0
+    assert dhw.heat_j == heating.heat_j > 0.0
+    assert model.start_defrost_chance(6.0) > 0.95
+    assert model.start_defrost_chance(14.0) < 0.05
+
+
+def test_the_compressor_map_is_fitted_outside_the_defrosts():
+    """A defrost's reversed heat is no part of the compressor's map: its
+    rows and their recovery are left out (see _defrost's thaws), as is the
+    run's rise to its top speed, the water lagging it - and hot water's
+    readings never count as frosting (see frost_heat_loss)."""
+
+    rng = np.random.default_rng(3)
+    df = _simulate(rng, SWW_STATE, t_supply=50.0)
+    df["Q_th"] = 6000.0
+    df["compressor_frequency"] = 60.0
+    df.loc[df.index[:3], ["compressor_frequency", "Q_th"]] = (40.0, 3000.0)
+    df.loc[df.index[100:110], "Q_th"] = -2000.0
+    thaws = ((df.at[100, "time"], df.at[109, "time"]),)
+
+    readings = HeatPumpCOPIdentifier(key="dhw")._map_readings(
+        df, np.ones(len(df), dtype=bool), thaws
+    )
+
+    assert len(readings) == len(df) - 13
+    assert (readings["heat"] == 6000.0).all()
+    assert not readings["frosted"].any()
+
+
 def test_the_frost_free_fit_leaves_out_the_readings_whose_coil_frosts():
     """Readings below 2 degC whose coil reads frosted draw 15% more power
     than the frost-free coil: with the coil's temperature the fit reads the
@@ -1357,16 +1512,22 @@ def test_a_frosting_coil_moves_less_heat_per_turn():
             "time": pd.date_range("2026-11-20", periods=600, freq="5min", tz="UTC"),
             "compressor_frequency": speed_hz,
             "T_outdoor": T_outdoor,
+            "T_supply": rng.uniform(25.0, 35.0, 600),
             "Q_th": heat_w + rng.normal(0.0, 30.0, 600),
         }
     )
 
-    fitted, loss = HeatPumpCOPIdentifier(key="heating")._fit_speed_heat(df, frosted)
+    # No hot water's readings in the raw data: the floor's map alone.
+    fitted, loss, supply_c = HeatPumpCOPIdentifier(key="heating")._fit_speed_heat(
+        df.assign(state=HEATING_STATE), df, frosted
+    )
 
     grid_hz, grid_c = np.meshgrid(
         np.linspace(26.0, 60.0, 5), np.linspace(-4.0, 12.0, 5)
     )
-    assert HeatPumpCOPModel.heat_at_speed_w(fitted, grid_hz, grid_c) == pytest.approx(
+    assert HeatPumpCOPModel.heat_at_speed_w(
+        fitted, grid_hz, grid_c, supply_c
+    ) == pytest.approx(
         HeatPumpCOPModel.heat_at_speed_w(line, grid_hz, grid_c), rel=0.01
     )
     assert loss == pytest.approx(0.2, abs=0.01)

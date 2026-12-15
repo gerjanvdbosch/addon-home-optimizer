@@ -996,9 +996,13 @@ class MPCOptimizer:
         # the flat boiler_electrical_power_w assumption until then.
         self.cop_model = cop_model
 
-    def solve(self, data: MPCInput) -> MPCResult:
+    def solve(self, data: MPCInput, program: bool = True) -> MPCResult:
         """The optimal plan, or the best one found within
-        MPCConfig.solve_time_limit_s."""
+        MPCConfig.solve_time_limit_s. Without `program` the previous plan is
+        only carried on, by the search alone: every choice open again takes
+        the program minutes, and nothing but a new forecast moves them (see
+        Optimization.program_due). The program follows after all where the
+        previous plan cannot be carried on (see _carried_on)."""
 
         self._validate_input(data)
 
@@ -1012,19 +1016,26 @@ class MPCOptimizer:
 
         # One time limit for the whole solve, the search below included: the
         # jobs queue one after another, every five minutes.
+        search_s = SEARCH_RESERVE_SHARE * self.config.solve_time_limit_s
+
+        if not program:
+            carried = self._carried_on(data, tank, time.monotonic() + search_s)
+
+            if carried is not None:
+                return carried
+
         deadline = time.monotonic() + self.config.solve_time_limit_s
-        program_deadline = (
-            deadline - SEARCH_RESERVE_SHARE * self.config.solve_time_limit_s
-        )
         # A program that found no plan in its time leaves the plan to the
         # search, which prices its starting plans whatever the time: a solve
         # stopped with none left the house on its previous plan (3 Dec 2026,
         # a run under way, 1 of 20 cases).
         try:
-            result, chosen = self._solve_with_zone(data, tank, program_deadline)
+            result, chosen, relaxed = self._solve_with_zone(
+                data, tank, deadline - search_s
+            )
         except RuntimeError as error:
             logger.warning("%s: the search's plans instead", error)
-            result, chosen = None, ()
+            result, chosen, relaxed = None, (), None
 
         # Then the plan as runs (see _search), from the program's plan and the
         # previous one, in the time the program left: it finds plans the
@@ -1038,12 +1049,7 @@ class MPCOptimizer:
         # program round around the zone as settled: 24 replays (1-8 Dec
         # 2026, with and without a previous plan) the same plans without it.
         if result is None:
-            n = tank.num_steps
-            planned = (
-                tuple((list(data.previous_space_on) + [0] * n)[:n]),
-                tuple((list(data.previous_tank_on) + [0] * n)[:n]),
-                (0,) * n,
-            )
+            planned = self._previous(data, tank)
         else:
             planned = (
                 tuple(int(on) for on in result.space_schedule),
@@ -1057,19 +1063,67 @@ class MPCOptimizer:
         if result is not None:
             result = self._held_result(data, tank, planned) or result
 
-        searched, _, held = self._search(data, tank, deadline, planned)
+        result = self._searched(data, tank, deadline, planned, result, relaxed)
 
         if result is None:
-            result = searched and self._held_result(data, tank, searched)
+            raise RuntimeError("Neither the program nor the search found a plan")
 
-            if result is None:
-                raise RuntimeError("Neither the program nor the search found a plan")
+        return result
 
-            return result
+    @staticmethod
+    def _previous(data: MPCInput, tank: TankSetting) -> tuple:
+        """The previous plan's on/off steps, as _search takes a plan."""
+
+        n = tank.num_steps
+
+        return (
+            tuple((list(data.previous_space_on) + [0] * n)[:n]),
+            tuple((list(data.previous_tank_on) + [0] * n)[:n]),
+            (0,) * n,
+        )
+
+    def _carried_on(
+        self, data: MPCInput, tank: TankSetting, deadline: float
+    ) -> MPCResult | None:
+        """The previous plan, moved by the search where that is cheaper; None
+        where it no longer holds - the heat pump does something else than it
+        had - or what comes of it misses the zone's band or the tank's target:
+        its moves are too small to put that right (replay of 14 Dec 2026 8 K
+        colder: hot water begun by itself, its block broken off after half an
+        hour, the target missed)."""
+
+        planned = self._previous(data, tank)
+        result = self._held_result(data, tank, planned)
+
+        if result is None:
+            return None
+
+        result = self._searched(data, tank, deadline, planned, result)
+        missed_k = max(result.zone_below_band_k, result.tank_below_band_k)
+
+        return result if missed_k <= ZONE_BOUND_MARGIN_K else None
+
+    def _searched(
+        self,
+        data: MPCInput,
+        tank: TankSetting,
+        deadline: float,
+        planned: tuple,
+        result: MPCResult | None,
+        relaxed: Sequence[float] | None = None,
+    ) -> MPCResult | None:
+        """`planned`, solved as `result`, or the plan the search finds from it
+        where that is cheaper; the search's alone without a result, None if it
+        finds none either."""
+
+        searched, _, held = self._search(data, tank, deadline, planned, relaxed)
+
+        if result is None:
+            return searched and self._held_result(data, tank, searched)
 
         # Compared held to their own runs, each closing the rest's loops where
         # its own heat brings the rooms to their setpoints (see
-        # _add_space_heating): the search's prices take them left alone.
+        # _add_space_heating): the search's prices take the program's plan's.
         if searched is None or searched == planned:
             return result
 
@@ -1085,8 +1139,9 @@ class MPCOptimizer:
 
     def _solve_with_zone(
         self, data: MPCInput, tank: TankSetting, deadline: float
-    ) -> tuple[MPCResult, tuple[tuple[int, int], ...]]:
-        """The plan with the zone, and the tank's pattern in it (see _runs),
+    ) -> tuple[MPCResult, tuple[tuple[int, int], ...], list[float]]:
+        """The plan with the zone, the tank's pattern in it (see _runs) and
+        how far the program's relaxation runs the zone (see _relaxed_zone),
         searched for until `deadline` (time.monotonic())."""
 
         model = self._build_model(data, tank)
@@ -1266,10 +1321,19 @@ class MPCOptimizer:
             for k in model.K
         )
 
-        return self._extract_result(model, data, results.termination_condition), chosen
+        return (
+            self._extract_result(model, data, results.termination_condition),
+            chosen,
+            on,
+        )
 
     def _search(
-        self, data: MPCInput, tank: TankSetting, deadline: float, planned: tuple
+        self,
+        data: MPCInput,
+        tank: TankSetting,
+        deadline: float,
+        planned: tuple,
+        relaxed: Sequence[float] | None = None,
     ) -> tuple[tuple | None, float, bool]:
         """The plan as runs: the zone's runs and the tank's blocks searched
         for directly, each plan priced exactly - its on/off steps held, the
@@ -1298,7 +1362,13 @@ class MPCOptimizer:
         on/off per step, its cost - no dearer than `planned` - and whether it
         is the previous plan held, within PLAN_HOLD_EUR of the best."""
 
-        model = self._build_model(data, tank, held=True)
+        # Through the loops `planned`'s own runs leave open, as the plan found is
+        # kept (see _held_result): left alone, the rest's loops stayed open all
+        # run and took the heat that really warms the living room past its
+        # band, so the longer run looked the cheaper (real data, 18 Dec 2026:
+        # on to 18:45 at 1.428 against 1.438 EUR to 18:15, held to their own
+        # runs 1.475 against 1.423).
+        model = self._build_model(data, tank, held=True, zone_on=planned[0])
         solver = self._solver()
         solver.set_instance(model)
         num_steps = tank.num_steps
@@ -1551,32 +1621,6 @@ class MPCOptimizer:
 
             return plan
 
-        on = self._relaxed_zone(model, solver)
-        previous = repaired(
-            (
-                padded(data.previous_space_on),
-                padded(data.previous_tank_on),
-                (0,) * num_steps,
-            )
-        )
-        cheapest = min(
-            [repaired(planned), previous, just_in_time()]
-            + [
-                repaired(around(zone))
-                for zone in (
-                    data.previous_space_on,
-                    (),
-                    *(tuple(int(x >= share) for x in on) for share in (0.75, 0.25)),
-                )
-            ],
-            key=price,
-        )
-
-        if price(cheapest) == math.inf:
-            return None, math.inf, False
-
-        cheapest, previous = closed(cheapest), closed(previous)
-
         def placed(plan, start, end, at) -> tuple:
             """The plan with its tank block start:end moved to begin at `at`,
             the zone off there."""
@@ -1676,6 +1720,21 @@ class MPCOptimizer:
 
                         yield moved
 
+        def edged(zone, busy, start, end, steps):
+            """The floor's run start:end with either end `steps` further out
+            (1) or in (0), clear of the tank's blocks."""
+
+            for first, last, value in (
+                (start - steps, start, 1),
+                (start, start + steps, 0),
+                (end - steps, end, 0),
+                (end, end + steps, 1),
+            ):
+                if first < 0 or last > num_steps or (value and any(busy[first:last])):
+                    continue
+
+                yield value, zone[:first] + (value,) * steps + zone[last:]
+
         def reshaped(plan):
             zone, heat_pump, booster = plan
             busy = [h or b for h, b in zip(heat_pump, booster, strict=True)]
@@ -1703,36 +1762,55 @@ class MPCOptimizer:
                     continue
 
                 for steps in (1, 2):
-                    for first, last, value in (
-                        (start - steps, start, 1),
-                        (start, start + steps, 0),
-                        (end - steps, end, 0),
-                        (end, end + steps, 1),
-                    ):
-                        if first < 0 or last > num_steps:
-                            continue
-
-                        if value and any(busy[first:last]):
-                            continue
-
-                        moved = list(zone)
-                        moved[first:last] = [value] * (last - first)
-                        yield (tuple(moved), heat_pump, booster)
+                    for _, moved in edged(zone, busy, start, end, steps):
+                        yield (moved, heat_pump, booster)
 
                 moved = list(zone)
                 moved[start:end] = [0] * (end - start)
                 yield (tuple(moved), heat_pump, booster)
 
-        # Today's runs and blocks only: tomorrow's are planned again by the
-        # replans to come, and the search spent most of its moves on them
+        def traded(plan):
+            """Heat moved between today's runs and tomorrow's: one shorter,
+            the other as much longer, or a run of tomorrow's alone. Each half
+            by itself is dearer - the room or the next day short - so a plan
+            that heats on today for a short run tomorrow was held by every
+            solve after, 4 ct dearer all morning (replay of 14 Dec 2026)."""
+
+            zone, heat_pump, booster = plan
+            busy = [h or b for h, b in zip(heat_pump, booster, strict=True)]
+            found = runs(zone)
+            today = [run for run in found if day[run[0]] == day[0]]
+            later = [run for run in found if day[run[0]] != day[0]]
+
+            for steps in (4, 2, 1):
+                for run in today:
+                    for on, moved in edged(zone, busy, *run, steps):
+                        for other in later:
+                            for off, both in edged(moved, busy, *other, steps):
+                                if on != off:
+                                    yield (both, heat_pump, booster)
+
+            for steps in (2, 1):
+                for run in later:
+                    for _, moved in edged(zone, busy, *run, steps):
+                        yield (moved, heat_pump, booster)
+
+        # Tomorrow's runs only against today's and by themselves (see traded),
+        # its blocks not: they are planned again by the replans to come, and
+        # the search spent most of its moves on them
         # (real data, 18 Nov 2026: tomorrow's block moved a quarter at a time,
         # eleven times).
-        spent = {moves.__name__: 0.0 for moves in (fills, reshaped, relocated)}
+        spent = {moves.__name__: 0.0 for moves in (fills, reshaped, traded, relocated)}
 
-        def descended(plan, until: float, order) -> tuple:
+        def descended(
+            plan, until: float, order=(fills, reshaped, traded, relocated)
+        ) -> tuple:
             """The plan improved a move at a time until no move helps or
-            `until`: from each better plan the moves start over, in `order`,
-            the nearest first."""
+            `until`: from each better plan the moves start over, in `order`. The
+            few small moves first: the program's plan is too long where its own
+            runs close loops the program left open (see _add_space_heating),
+            and behind the tank's many places its end was never reached (replay
+            of 14 Dec 2026: on to 22:15 at 1.618 EUR, to 21:00 at 1.559)."""
 
             improved = True
 
@@ -1759,6 +1837,44 @@ class MPCOptimizer:
 
             return plan
 
+        # The program's relaxation where it had one (`relaxed`): only seeds
+        # come of it, each priced exactly, and solved again on this program
+        # it gave the same plans (11 real moments, 13-15 Dec 2026, 1-2 s less).
+        on = relaxed if relaxed is not None else self._relaxed_zone(model, solver)
+        previous = repaired(
+            (
+                padded(data.previous_space_on),
+                padded(data.previous_tank_on),
+                (0,) * num_steps,
+            )
+        )
+        # The small moves on the plans at hand before the seeds below: a price
+        # takes 0.05 s, a seed's tank plan 0.2 s, and at its time limit - every
+        # morning - the Home Assistant host, three times slower, was through
+        # the seeds only as its time was up: no plan moved at all (18 Dec 2026).
+        at_hand = descended(
+            min((repaired(planned), previous), key=price),
+            deadline,
+            (fills, reshaped, traded),
+        )
+        cheapest = min(
+            [at_hand, just_in_time()]
+            + [
+                repaired(around(zone))
+                for zone in (
+                    data.previous_space_on,
+                    (),
+                    *(tuple(int(x >= share) for x in on) for share in (0.75, 0.25)),
+                )
+            ],
+            key=price,
+        )
+
+        if price(cheapest) == math.inf:
+            return None, math.inf, False
+
+        cheapest, previous = closed(cheapest), closed(previous)
+
         # From the cheapest start and from the previous plan, the time shared:
         # an hour on, the previous plan can miss a target by a tenth of a
         # kelvin and cost more than the program's own until a move puts it
@@ -1770,15 +1886,7 @@ class MPCOptimizer:
 
         for i, start in enumerate(starts):
             until = time.monotonic() + (deadline - time.monotonic()) / (len(starts) - i)
-            # The previous plan wants repair first; a plan already sound, the
-            # tank moved first - the move that takes a slow host longest to
-            # reach otherwise, behind the small ones.
-            order = (
-                (fills, reshaped, relocated)
-                if start == previous
-                else (fills, relocated, reshaped)
-            )
-            best = min(best, descended(start, until, order), key=price)
+            best = min(best, descended(start, until), key=price)
 
         logger.info(
             "Plan searched: %.4f EUR, %d plans priced, %s",
@@ -1817,7 +1925,7 @@ class MPCOptimizer:
         results = solver.solve(model)
 
         if results.termination_condition != TerminationCondition.optimal:
-            logger.warning("The searched plan did not solve: the program's kept")
+            logger.warning("A plan held to its runs did not solve")
             return None
 
         results.solution_loader.load_vars()
@@ -2189,11 +2297,12 @@ class MPCOptimizer:
 
         solar_scenarios = surplus_scenarios(data)
         outdoor_c = list(data.outdoor_temperature_forecast)
-        # Less what defrosts take back from the water, as a mean over the
-        # running time (see HeatPumpCOPModel.defrost_heat_w): the compressor
-        # draws on through them, so in frost a run heats the tank slower for
-        # the same power (real data, 23 Nov 2026: at -3 to -4 degC a defrost
-        # every 40 minutes, some 0.5 kWh each, against a run's 3.9 kW).
+        # The heat line is the compressor's own, outside defrosts (see
+        # HeatPumpCOPModel.heat_input_w): less what defrosts past the
+        # start-up take back from the water, as a mean over the running time
+        # at the tank's own rate (see HeatPumpCOPModel.defrost_heat_w); a
+        # start's own defrost is in its ramp (see BoilerThermalModel.
+        # ramp_seconds_at).
         heat_w = [
             self._heat_at(outdoor_c[k] if outdoor_c else None)
             - (
@@ -2247,10 +2356,18 @@ class MPCOptimizer:
                 else 0.0
             )
             power_ramp_s = (cop and cop.start_power_ramp_seconds) or 0.0
+            # A start's own defrost comes within its start-up: not in a
+            # restart, nor in a run past its start-up without one.
+            start_defrost = (
+                not restarted and since_h * 3600.0 < HeatPumpCOPModel.START_UP_SECONDS
+            )
 
             for k in range(num_steps):
                 ramp_s = share * (
-                    self._ramp_seconds(outdoor_c[k] if outdoor_c else None) or 0.0
+                    self._ramp_seconds(
+                        outdoor_c[k] if outdoor_c else None, start_defrost
+                    )
+                    or 0.0
                 )
                 begin_h = since_h + step_start_h[k]
                 power_begin_h = power_since_h + step_start_h[k]
@@ -3830,11 +3947,15 @@ class MPCOptimizer:
 
         return self._ramp_share(dt_hours, self._ramp_seconds(outdoor_c))
 
-    def _ramp_seconds(self, outdoor_c: float | None) -> float | None:
+    def _ramp_seconds(
+        self, outdoor_c: float | None, start_defrost: bool = True
+    ) -> float | None:
         """How long a starting compressor takes to its heat (s), see
         _ramp_fraction and BoilerThermalModel.ramp_seconds_at."""
 
-        return self.thermal_model.ramp_seconds_at(self.cop_model, outdoor_c)
+        return self.thermal_model.ramp_seconds_at(
+            self.cop_model, outdoor_c, start_defrost
+        )
 
     @staticmethod
     def _ramp_share(dt_hours: float, ramp_seconds: float | None) -> float:
@@ -4400,8 +4521,9 @@ class MPCOptimizer:
         # with the run made it too hard to solve on a cold morning (16 Nov
         # 2026: 2.89 EUR after 11 minutes, 2.14 within reach); nor from the
         # previous plan's heat, which had every replan flip tomorrow's run
-        # (real data, 15 Nov 2026). The search prices its plans left alone,
-        # each plan it keeps is held to its own runs.
+        # (real data, 15 Nov 2026). The search prices its plans through the
+        # loops of the program's plan, each plan it keeps is held to its own
+        # runs.
         #
         # The loops open with the zone left alone, which the heat the plan
         # leaves at its end is judged against (see zone_end_heat_kwh).
@@ -5705,4 +5827,7 @@ class MPCOptimizer:
             )
             if hasattr(model, "zone_slack")
             else 0.0,
+            tank_below_band_k=max(
+                float(pyo.value(model.slack[k] - model.slack_in[k])) for k in model.K
+            ),
         )

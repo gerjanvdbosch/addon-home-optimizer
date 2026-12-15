@@ -1,4 +1,5 @@
 import dataclasses
+import hashlib
 import logging
 import math
 from collections.abc import Callable, Sequence
@@ -532,9 +533,19 @@ class Optimization:
         # end) the hot water alone, as the zone must not take that plan down
         # with it. Published as the status either way (see publish_status).
         status, plan_time, reason = "OK", now, None
+        basis = self.plan_basis(state, config, forecast_times, planned.zone_cooling)
 
         try:
-            result = optimizer.solve(planned)
+            result = optimizer.solve(
+                planned,
+                program=self.program_due(
+                    state.plan,
+                    basis,
+                    forecast_times,
+                    boiler_on_current,
+                    planned.space_on_current,
+                ),
+            )
 
             # A steered run heats at its least, more only into the sun - also
             # where that leaves the comfort band (started late, by hand or a
@@ -589,7 +600,7 @@ class Optimization:
         # the zone without its runs where an older whole one still has them.
         if status == "OK":
             self.state_manager.update_plan(
-                Plan(made=now, times=forecast_times, result=result)
+                Plan(made=now, times=forecast_times, result=result, basis=basis)
             )
 
         # A stop of the run under way holds until the compressor no longer
@@ -723,6 +734,51 @@ class Optimization:
             "electricity_step_kwh",
         }
     )
+
+    @staticmethod
+    def plan_basis(
+        state: State, config: Config, times: list[datetime], cooling: bool
+    ) -> str:
+        """What a plan's runs are chosen on, in short: the forecasts as
+        published, the configuration - prices and wanted temperatures - the
+        mode, and where the horizon ends. Not the readings nor what is predicted from
+        them, which drift every solve by less than a plan's runs answer to."""
+
+        basis = (
+            state.forecast.model_dump_json(),
+            config.model_dump_json(),
+            times[-1].isoformat(),
+            str(cooling),
+        )
+
+        return hashlib.sha256("".join(basis).encode()).hexdigest()
+
+    @classmethod
+    def program_due(
+        cls,
+        plan: Plan | None,
+        basis: str,
+        times: list[datetime],
+        tank_running: bool,
+        zone_running: bool,
+    ) -> bool:
+        """Whether the program is to plan anew, or the plan in force only to be
+        carried on (see MPCOptimizer.solve): anew on another basis (see
+        plan_basis) - the forecast is published once an hour, and every flip
+        of a plan over a night followed one (17 Dec 2026) - and where the heat
+        pump serves the tank or the zone though the plan does not, this
+        quarter hour nor the next, as a run started by hand."""
+
+        previous = cls.previous_plan(plan, times)
+
+        if previous is None or plan.basis != basis:
+            return True
+
+        result = previous[1]
+
+        return (tank_running and not any(result.schedule[:2])) or (
+            zone_running and not any(result.space_schedule[:2])
+        )
 
     @classmethod
     def previous_plan(
@@ -1442,11 +1498,10 @@ class Optimization:
         at its own model's rate and frost share at the step's forecast
         outdoor temperature (see
         HeatPumpCOPModel.defrost_rate_per_h), split between the tank and the
-        zone by their draw as planned_energy splits it. Cooling's coil is the
-        condenser: none. Past a run's start-up, as the rate is read: a defrost
-        within a cold start's first quarter hour (real data, Aug-Nov 2026:
-        ~10-15% of all, most in mild weather at hot water's starts) is not in
-        it."""
+        zone by their draw as planned_energy splits it, and the tank's start
+        from rest its own start-up defrost by its chance (see
+        HeatPumpCOPModel.start_defrost_chance), as its ramp plans it. Cooling's
+        coil is the condenser: none."""
 
         step_hours = optimizer.config.step_hours
         steps = len(result.schedule)
@@ -1485,6 +1540,19 @@ class Optimization:
                 defrosts += count
                 frost_hours += running_h * float(model.frost_share(outdoor[k]))
                 heat_kwh += count * model.defrost_heat_j / 3.6e6
+
+            tank = optimizer.cop_model
+            before_on = (
+                (data.boiler_on_current or data.space_on_current)
+                if k == 0
+                else result.schedule[k - 1]
+                or bool(result.space_schedule and result.space_schedule[k - 1])
+            )
+
+            if tank is not None and result.schedule[k] and not before_on and outdoor:
+                chance = tank.start_defrost_chance(outdoor[k])
+                defrosts += chance
+                heat_kwh += chance * tank.defrost_heat_j / 3.6e6
 
             rows.append((times[k], defrosts, frost_hours, heat_kwh, running_hours))
 
@@ -2089,7 +2157,8 @@ class Optimization:
                 pv if not pv.empty else None,
                 self.loader.load(
                     identifier.habit_dataset(),
-                    now - timedelta(days=identifier.HABIT_HISTORY_DAYS),
+                    # The longer of the two habits: who is home's.
+                    now - timedelta(days=identifier.PRESENCE_HABIT_DAYS),
                     now,
                 ),
                 self._room_heat_habit(state, config, identifier, now),

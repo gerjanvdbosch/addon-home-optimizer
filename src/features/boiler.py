@@ -1245,8 +1245,9 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
     ) -> tuple[np.ndarray, np.ndarray]:
         """Replays MPCOptimizer's single-node planning model (lumped_tank_state_space
         with the heat it plans: BoilerThermalModel.heat_at the outdoor
-        temperature, on its ramp from a start but not where the zone hands the
-        running compressor over) over every real heating run in
+        temperature less the defrosts expected past the start-up, on its ramp
+        from a start - a start's own defrost in it - but not where the zone
+        hands the running compressor over) over every real heating run in
         `df` it can follow without a data gap or a following run interfering,
         from the tank as the plan reads it at the run's start - mixed, the cold
         layer below the sensors included (see BoilerThermalModel
@@ -1340,16 +1341,18 @@ class BoilerThermalIdentifier(SystemIdentifier[BoilerThermalModel]):
                 a_d, b_d = discretized[dt]
 
                 # Same heat sources MPCOptimizer plans with: the booster at its
-                # identified heat, the heat pump at its heat line but never
-                # lifting the tank past its own limit (it modulates down there).
+                # identified heat, the heat pump at its heat line less the
+                # defrosts expected past the start-up, never lifting the tank
+                # past its own limit (it modulates down there).
                 booster_step = bool(on[i] and booster[i])
                 booster_heat_w = model.booster_heat_w
 
                 if booster_step and booster_heat_w is not None:
                     q_in = booster_heat_w
                 elif on[i]:
-                    q_in = model.heat_at(
-                        cop, None if np.isnan(outdoor_c[i]) else float(outdoor_c[i])
+                    at_c = None if np.isnan(outdoor_c[i]) else float(outdoor_c[i])
+                    q_in = model.heat_at(cop, at_c) - (
+                        cop.defrost_heat_w(at_c) if cop is not None else 0.0
                     )
 
                     # Coming up to speed: the step's mean share of a linear

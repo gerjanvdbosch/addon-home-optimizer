@@ -64,9 +64,9 @@ class _ConfigRepository:
         return object()
 
 
-def _identification(identifiers, tmp_path) -> Identification:
+def _identification(identifiers, tmp_path, loader=None) -> Identification:
     return Identification(
-        loader=_Loader(),
+        loader=loader or _Loader(),
         config_repository=_ConfigRepository(),
         state_manager=None,
         path=tmp_path,
@@ -128,14 +128,15 @@ def test_a_model_with_nothing_saved_is_not_attempted_twice(tmp_path, caplog):
 def test_a_stale_saved_model_is_dropped_and_refitted(tmp_path, caplog):
     """With something saved, one failure is worth a second attempt from scratch."""
 
-    calls = {"n": 0}
-
     class _StaleOnce(_Identifier):
+        def load(self, path: Path) -> None:
+            if (path / "boiler.joblib").exists():
+                self.model = "stale"
+
         def calibrate(self, df: pd.DataFrame) -> None:
             self.attempts += 1
-            calls["n"] += 1
-            # Fails only while the saved model is still there.
-            if (tmp_path / "boiler.joblib").exists():
+            # Fails only while it starts from the saved model.
+            if self.model == "stale":
                 raise ValueError("feature mismatch")
             self.calibrated = True
 
@@ -148,6 +149,39 @@ def test_a_stale_saved_model_is_dropped_and_refitted(tmp_path, caplog):
     assert identifier.attempts == 2
     assert identifier.calibrated and identifier.saved
     assert "dropping it and fitting from scratch" in caplog.text
+
+
+def test_a_saved_model_stays_when_its_refit_fails_too(tmp_path):
+    """Dropped for the retry, not deleted: should the refit from scratch fail
+    as well, the plan still has the model it ran on."""
+
+    (tmp_path / "boiler.joblib").write_bytes(b"saved")
+    broken = _Identifier("boiler", ValueError("no measurements remain"))
+
+    _identification([broken], tmp_path).calibrate(CalibrateConfig(days=60))
+
+    assert broken.attempts == 2
+    assert (tmp_path / "boiler.joblib").read_bytes() == b"saved"
+
+
+def test_data_that_cannot_be_loaded_keeps_the_saved_models(tmp_path, caplog):
+    """The database down at calibration time would cost every saved model if
+    a failed load dropped each: the retry cannot load either."""
+
+    class _Down(_Loader):
+        def load(self, dataset, start, end) -> pd.DataFrame:
+            raise ConnectionError("database unreachable")
+
+    (tmp_path / "boiler.joblib").write_bytes(b"saved")
+    identifier = _Identifier("boiler")
+    with caplog.at_level(logging.ERROR):
+        _identification([identifier], tmp_path, _Down()).calibrate(
+            CalibrateConfig(days=60)
+        )
+
+    assert identifier.attempts == 0
+    assert (tmp_path / "boiler.joblib").read_bytes() == b"saved"
+    assert "keeping its saved model" in caplog.text
 
 
 def test_validate_without_a_target_validates_every_model(tmp_path, caplog):

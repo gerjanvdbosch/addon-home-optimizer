@@ -172,36 +172,44 @@ class BoilerThermalModel:
 
     def heat_at(self, cop: "HeatPumpCOPModel | None", outdoor_c: float | None) -> float:
         """The heat a running compressor puts into the tank at this outdoor
-        temperature (W): the COP model's calorimetric line (see
+        temperature (W): the COP model's compressor map (see
         HeatPumpCOPModel.heat_input_w), or without it or an outdoor
         temperature the tank's own calorimetric heat (q_in_steady_w) - else
         q_in_nominal_w, an average over whole runs that includes their ramp
         and so understates a running compressor. All of them from the flow
         the water really has (see flow_gain)."""
 
-        if cop is None or outdoor_c is None or not cop.q_in_at_zero_outdoor_w:
+        if cop is None or outdoor_c is None or not cop.heat_input_known:
             return self.q_in_steady_w or self.q_in_nominal_w
 
         return float(cop.heat_input_w(outdoor_c))
 
     def ramp_seconds_at(
-        self, cop: "HeatPumpCOPModel | None", outdoor_c: float | None
+        self,
+        cop: "HeatPumpCOPModel | None",
+        outdoor_c: float | None,
+        start_defrost: bool = True,
     ) -> float | None:
         """How long a compressor started for the tank takes to rise linearly
         to its heat (s) at this outdoor temperature: the ramp that leaves the
         COP model's start-up shortfall there short of its heat line (see
-        HeatPumpCOPModel.start_shortfall_at_zero_outdoor_j), else the COP
-        model's or the tank's own ramp timed from the run's start."""
+        HeatPumpCOPModel.start_shortfall_at_zero_outdoor_j), with the heat a
+        defrost in the start-up is expected to take back (see
+        HeatPumpCOPModel.start_defrost_j) unless start_defrost is False - a
+        restart after a defrost, or a run past its start-up without one -
+        else the COP model's or the tank's own ramp timed from the run's
+        start."""
 
         if (
             cop is not None
             and outdoor_c is not None
             and cop.start_shortfall_at_zero_outdoor_j
-            and cop.q_in_at_zero_outdoor_w
+            and cop.heat_input_known
         ):
             shortfall_j = (
                 cop.start_shortfall_at_zero_outdoor_j
                 + cop.start_shortfall_per_outdoor_j_per_k * outdoor_c
+                + (cop.start_defrost_j(outdoor_c) if start_defrost else 0.0)
             )
             return max(2.0 * shortfall_j / float(cop.heat_input_w(outdoor_c)), 0.0)
 
@@ -343,9 +351,16 @@ class BuildingThermalModel:
     extension_west_depth_ratio: float = 0.0
     # The horizon the houses or trees across the street make on either side
     # of the facade's normal, east (the morning) and west (degrees of the
-    # sun's elevation): the direct sun reaches the thermostat's room's glazing
-    # only above it (see physics.horizon_visible_fraction). The rest,
-    # upstairs, looks over them. Zero is an open horizon - and a model saved
+    # sun's elevation): the direct sun reaches both floors' glazing only above
+    # it (see physics.horizon_visible_fraction). The same angle for the rest,
+    # upstairs: seen from glass a floor (~2.9 m) higher, an obstruction at a
+    # distance d stands lower by tan a = tan a_ground - 2.9 / d, and d is far
+    # enough for that to be lost in the fit - the angle upstairs, read off
+    # the data with d free, went to d's open end (real data, Nov-Dec 2026:
+    # the rest on sunny days 0.150 K off from 07:00 to 19:00 with no horizon
+    # upstairs, 0.121 at d = 25 m, 0.106 at the same angle). Without it the
+    # low winter sun, 14.6 degrees at noon in December, put the rest 0.2-0.27
+    # K too warm on sunny days. Zero is an open horizon - and a model saved
     # before it.
     horizon_east_deg: float = 0.0
     horizon_west_deg: float = 0.0
@@ -359,6 +374,11 @@ class BuildingThermalModel:
     # then enters the slabs directly - and a model saved before it.
     screed_capacity_j_per_k: float = 0.0
     screed_to_slab_w_per_k: float = 0.0
+    # The floor pipes' UA to it (W/K, every loop open), read off the runs with
+    # the screed - from each run's start, as a plan follows the floor (see
+    # BuildingThermalIdentifier._fit_screed) - and the floor circuit's (see
+    # features.floor). 0.0 without a screed - and a model saved before it.
+    screed_pipe_ua_w_per_k: float = 0.0
     # Between the screed's lower half, the pipes', and its upper half, the
     # floor's surface (W/K, the whole floor): the pipes lie low in the screed,
     # so their heat crosses it before the rooms see it (real data, 15 runs Oct
@@ -538,6 +558,11 @@ class HeatPumpCOPModel:
     # HeatPumpCOPIdentifier.calibrate()).
     POWER_FIT_T_LOW_C: ClassVar[float] = 30.0
     POWER_FIT_T_HIGH_C: ClassVar[float] = 60.0
+    # A run's start-up from a compressor at rest (s): the readings the steady
+    # lines leave out, and where a defrost is the start's own (see
+    # start_defrost_max): the coil dips as the compressor rises (real data,
+    # Sep-Dec 2026: hot water's start defrosts 11-16 minutes in).
+    START_UP_SECONDS: ClassVar[float] = 15.0 * 60.0
 
     eta_carnot: float
     # The approaches of the water-side plate exchanger and the outdoor coil
@@ -569,23 +594,14 @@ class HeatPumpCOPModel:
     q_th_at_power_fit_low_w: float = 0.0
     q_th_at_power_fit_high_w: float = 0.0
     q_th_per_outdoor_w_per_k: float = 0.0
-    # The heat a DHW run puts into the tank once past its start-up (W), at
-    # 0 degC outdoor and per K warmer: measured calorimetrically over every such
-    # reading, modulation included (see HeatPumpCOPIdentifier._fit_heat_input),
-    # rather than fitted through the electrical power like the line above - it
-    # sets how fast the tank heats, so how long a run lasts. It rises with the
-    # outdoor temperature for the same reason as that line (real data: 6.3 kW at
-    # 17 degC, +55 W per K); a summer median of 6.6 kW planned autumn runs
-    # minutes too short. 0.0 until calibrated: planning then uses the boiler's
-    # own q_in_steady_w.
-    q_in_at_zero_outdoor_w: float = 0.0
-    q_in_per_outdoor_w_per_k: float = 0.0
-    # The compressor speed a DHW run rises to and holds (Hz) at the outdoor
-    # temperatures it was seen at (degC, rising), and the speed the heat and
-    # power lines above are given at. The outdoor unit caps its speed by its
-    # own outdoor reading, higher in colder air to make up for the thinner
-    # vapour (real data, Jun-Nov 2026: 48 Hz above 26.5 degC in 15 runs,
-    # 60 Hz down to 5.8 degC in 122, 70 Hz below 4.8 degC in 3). A compressor
+    # The compressor speed a DHW run holds on average past its start-up (Hz)
+    # at the outdoor temperatures it was seen at (degC, rising) - the speed its
+    # heat is read at on the compressor map (see heat_input_w) - and the speed
+    # the power lines above are given at. The outdoor unit caps its
+    # speed by its own outdoor reading, higher in colder air to make up for
+    # the thinner vapour (real data, Jun-Nov 2026: 48 Hz above 26.5 degC in 15
+    # runs, 60 Hz down to 5.8 degC in 122, 70 Hz below 4.8 degC in 3), and a
+    # run capped at 70 turns back from there (66 Hz on average). A compressor
     # moves a fixed volume per turn, so heat and power follow the speed at
     # the same temperatures (lines fitted on the 60 Hz runs alone and scaled
     # read the others' power 3.5 and 7% low, where unscaled it was 16% high
@@ -623,8 +639,8 @@ class HeatPumpCOPModel:
     # minute). 0.0 until calibrated: DHW planning then uses the boiler's, a
     # floor run none (real cooling data: 530 s over 30 runs).
     start_ramp_seconds: float = 0.0
-    # The heat (J) a DHW run's start-up leaves short of the heat line above
-    # (q_in_at_zero_outdoor_w), at 0 degC outdoor and per K warmer - the
+    # The heat (J) a DHW run's start-up leaves short of its heat (see
+    # heat_input_w), at 0 degC outdoor and per K warmer - the
     # energy start_ramp_seconds is read off, run by run (see
     # HeatPumpCOPIdentifier._start_up). The compressor's speed rises the
     # same way every run (firmware: 36 Hz at 5 min, 60 Hz at 20), but in
@@ -671,13 +687,31 @@ class HeatPumpCOPModel:
     # last (40 min and up on its split units; the Ecodan's is not published):
     # real data, Oct-Nov 2026, a defrost every 34-42 running minutes from -4
     # to +1 degC whatever the speed, 1.0-1.7 per running hour below 3 degC,
-    # 0.3 at 3-4, under 0.2 above. Defrosts in a run's start-up are a
-    # start's, not left in. 0.0 until calibrated, and for cooling: its
-    # outdoor coil is the condenser.
+    # 0.3 at 3-4, under 0.2 above. Each mode its own: the controller's
+    # trigger is the coil's approach as well as its interval, and the tank's
+    # short runs at high speed met neither in the frost (real data, Nov 2026:
+    # one defrost past the start-up in 7 runs below 4 degC, where the rate
+    # shared with heating gave 7.4). Defrosts in a run's start-up are a
+    # start's (see start_defrost_max). 0.0 until calibrated, and for
+    # cooling: its outdoor coil is the condenser.
     defrost_max_rate_per_h: float = 0.0
     defrost_half_outdoor_c: float = 0.0
     defrost_width_k: float = 1.0
     defrost_heat_j: float = 0.0
+    # The chance a start from rest defrosts within its start-up
+    # (START_UP_SECONDS): at most start_defrost_max where it is cold, half
+    # that at start_defrost_half_outdoor_c (degC), over a spread
+    # start_defrost_width_k (K) - chance = max / (1 + exp((T - half) /
+    # width)). The coil dips below the frost point as the compressor rises,
+    # and the controller defrosts then once its interval has passed since the
+    # last (real data, Sep-Dec 2026, hot water starts from rest: 6 of 6 at
+    # 4-8 degC, 7 of 10 at 8-12, 2 of 6 at 12-16; a run handed over at speed
+    # has no such dip). Each costs the water defrost_heat_j (0.53 kWh more
+    # short over the start's 45 minutes than one without, against 0.56). 0.0
+    # until calibrated, and for the floor (see HeatPumpCOPIdentifier._defrost).
+    start_defrost_max: float = 0.0
+    start_defrost_half_outdoor_c: float = 0.0
+    start_defrost_width_k: float = 1.0
     # Where the coil's own temperature is measured: the coil temperature
     # (degC) at and below which it frosts - the warmest it read the minute
     # before any defrost, so no defrost comes from a clear coil (real data,
@@ -725,14 +759,28 @@ class HeatPumpCOPModel:
     # 0.0 until calibrated, and for the other modes: the fixed approaches.
     approach_heat_w: float = 0.0
     approach_per_heat_k_per_w: float = 0.0
-    # The heat (W) a run moves at a compressor speed f (Hz) and the
-    # temperature T (degC) of what its evaporator draws the heat from:
-    # c0 + c1 f + c2 T + c3 f T - a compressor moves a fixed volume per turn,
-    # of a vapour denser the warmer that is. Heating draws it from the outdoor
-    # air, cooling from the floor's water (its return; real cooling data,
-    # Jun-Aug 2026, 26 runs held out in turn: 247 W per run against 294 on
-    # the outdoor temperature). Empty until calibrated, and for DHW.
+    # The heat (W) a run moves at a compressor speed f (Hz), the temperature
+    # T (degC) of what its evaporator draws the heat from and the temperature
+    # S (degC) of what its condenser gives it to: c0 + c1 f + c2 T + c3 f T +
+    # c4 S + c5 f S - a compressor moves a fixed volume per turn, of a vapour
+    # denser the warmer T is, and less of it the higher the pressure it is
+    # pushed to (S). One compressor, so one map for heating and hot water,
+    # fitted on both: drawn from the outdoor air, given to the supply. Fitted
+    # per mode the floor's runs (26-50 Hz) said little of the speed and hot
+    # water's (48-70 Hz, 46 degC supply) nothing of the supply; together,
+    # each week fitted on the weeks before it (real data, Oct-Dec 2026),
+    # heating's heat per hour came out 289 W off against 344, hot water's
+    # tank after a run 1.42 K against 1.38 (-1%/K of supply). Cooling draws
+    # from the floor's water (its return; real cooling data, Jun-Aug 2026, 26
+    # runs held out in turn: 247 W per run against 294 on the outdoor
+    # temperature) and keeps its own, without S: its summer runs do not show
+    # it. Empty until calibrated.
     speed_heat_w: tuple[float, ...] = ()
+    # The supply (degC) the map is read at where the plan gives none: the
+    # mean over this mode's readings it was fitted on - hot water's heat per
+    # step does not follow its tank (within noise, real data), the floor's
+    # least heat the supply it ends up at. 0.0 for cooling.
+    heat_supply_c: float = 0.0
     # The share of that heat a frosting coil loses (0-1), in proportion to the
     # share of the time it frosts (frost_share): frost lowers the evaporating
     # temperature (see frost_approach_k), so the vapour the compressor draws
@@ -743,7 +791,9 @@ class HeatPumpCOPModel:
     # K of the 9 K frost approach, against 1.7% per K the line itself falls
     # with the air at 35 Hz); the line fitted on both, the heat came out 6%
     # low for a clear coil and 8% high for a frosting one. 0.0 without the
-    # coil's temperature, and for the other modes.
+    # coil's temperature, and for the other modes: a hot water run, an hour
+    # long, lays too little frost to show (fitted 0-5% against the map, its
+    # tank after a run 1.46 K off against 1.42 without).
     frost_heat_loss: float = 0.0
     # The speed (Hz) runs hold once past their start at their least, at the
     # outdoor temperatures they were seen at (degC, rising): the outdoor
@@ -774,22 +824,35 @@ class HeatPumpCOPModel:
         return self.supply_overshoot_k, self.supply_overshoot_gone_rise_k
 
     @staticmethod
-    def heat_at_speed_w(speed_heat_w: tuple[float, ...], speed_hz, T_source):
+    def heat_at_speed_w(
+        speed_heat_w: tuple[float, ...], speed_hz, T_source, T_sink=0.0
+    ):
         """The heat (W) a run moves at this compressor speed, drawing it from
-        T_source (degC), by the line speed_heat_w. Scalars or arrays."""
+        T_source and giving it to T_sink (degC), by the map speed_heat_w - a
+        map without the sink's terms (cooling's) holds them at zero. Scalars
+        or arrays."""
 
-        c0, c1, c2, c3 = speed_heat_w
+        c0, c1, c2, c3, c4, c5 = (*speed_heat_w, 0.0, 0.0)[:6]
 
-        return c0 + c1 * speed_hz + c2 * T_source + c3 * speed_hz * T_source
+        return (
+            c0
+            + c1 * speed_hz
+            + (c2 + c3 * speed_hz) * T_source
+            + (c4 + c5 * speed_hz) * T_sink
+        )
 
-    def speed_heat_w_at(self, speed_hz, T_outdoor, T_water=None):
+    def speed_heat_w_at(self, speed_hz, T_outdoor, T_water=None, T_supply=None):
         """The heat (W) a run moves at this compressor speed and outdoor
-        temperature, drawn from the outdoor air heating - its coil frosting
-        the share of the time it does there (see frost_heat_loss) - and from
-        the floor's water at T_water (degC) cooling. Scalars or arrays."""
+        temperature, drawn from the outdoor air into the supply at T_supply
+        (degC; heat_supply_c without one) heating - its coil frosting the
+        share of the time it does there (see frost_heat_loss) - and from the
+        floor's water at T_water (degC) cooling. Scalars or arrays."""
 
         return self.heat_at_speed_w(
-            self.speed_heat_w, speed_hz, T_water if self.cooling else T_outdoor
+            self.speed_heat_w,
+            speed_hz,
+            T_water if self.cooling else T_outdoor,
+            self.heat_supply_c if T_supply is None else T_supply,
         ) * (1.0 - self.frost_heat_loss * self.frost_share(T_outdoor))
 
     def start_power_w(self, T_outdoor: float) -> float:
@@ -927,10 +990,37 @@ class HeatPumpCOPModel:
 
         return self.defrost_rate_per_h(outdoor_c) * self.defrost_heat_j / 3600.0
 
-    def heat_input_w(self, T_outdoor):
-        """The heat a DHW run puts into the tank past its start-up (W), see
-        q_in_at_zero_outdoor_w. Scalars or arrays."""
+    def start_defrost_chance(self, outdoor_c: float) -> float:
+        """The chance a start from rest defrosts in its start-up at this
+        outdoor temperature (0-1), see start_defrost_max."""
 
-        return self.speed_ratio(T_outdoor) * (
-            self.q_in_at_zero_outdoor_w + self.q_in_per_outdoor_w_per_k * T_outdoor
+        z = np.clip(
+            (outdoor_c - self.start_defrost_half_outdoor_c)
+            / self.start_defrost_width_k,
+            -60.0,
+            60.0,
+        )
+
+        return float(self.start_defrost_max / (1.0 + np.exp(z)))
+
+    def start_defrost_j(self, outdoor_c: float) -> float:
+        """The heat a start from rest is expected to lose to a defrost in its
+        start-up at this outdoor temperature (J)."""
+
+        return self.start_defrost_chance(outdoor_c) * self.defrost_heat_j
+
+    @property
+    def heat_input_known(self) -> bool:
+        """Whether heat_input_w has its map and the speed it reads it at."""
+
+        return bool(self.speed_heat_w and self.speed_hz)
+
+    def heat_input_w(self, T_outdoor):
+        """The heat a DHW run puts into the tank past its start-up (W): the
+        compressor map at the speed it holds there (see speed_heat_w and
+        speed_hz), outside its defrosts, which are planned by their own chance
+        (see defrost_heat_w and start_defrost_j). Scalars or arrays."""
+
+        return self.speed_heat_w_at(
+            np.interp(T_outdoor, self.speed_outdoor_c, self.speed_hz), T_outdoor
         )

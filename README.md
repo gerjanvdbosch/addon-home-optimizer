@@ -417,7 +417,7 @@ on these sensors: it handles the DHW and zone schedule.
 
 1. In Home Assistant go to **Settings → Automations & scenes → Blueprints → Import
    blueprint** and paste
-   `https://github.com/gerjanvdbosch/addon-home-optimizer/blob/main/blueprints/home_optimizer_mpc.yaml`.
+   `https://github.com/gerjanvdbosch/addon-home-optimizer/blob/main/blueprints/home_optimizer.yaml`.
 2. Create an automation from it and select your entities. Adjust the time windows and
    temperatures if needed.
 

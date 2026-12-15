@@ -1,6 +1,7 @@
 import dataclasses
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import highspy
 import numpy as np
@@ -68,6 +69,21 @@ COP_MODEL = HeatPumpCOPModel(
     held_speed_outdoor_c=(0.0,),
     held_speed_hz=(30.0,),
 )
+
+
+def _tank_heat(cop, at_zero_w: float, per_k_w: float = 0.0):
+    """cop with hot water's heat at_zero_w + per_k_w * T outdoor (W): its map
+    at the 60 Hz it holds and its power lines are given at, the floor's least
+    heat half of it (at 30 Hz)."""
+
+    return replace(
+        cop,
+        speed_heat_w=(0.0, at_zero_w / 60.0, 0.0, per_k_w / 60.0),
+        speed_outdoor_c=(0.0,),
+        speed_hz=(60.0,),
+        reference_speed_hz=60.0,
+    )
+
 
 # Solar rising to a midday peak then falling, 24 steps of 15 minutes (6 hours).
 _SOLAR_MIDDAY_W = [500, 1000, 2000, 3000, 3500, 3000, 2000, 1000, 500, 0.0]
@@ -1231,13 +1247,17 @@ def test_the_plans_search_is_never_dearer_than_the_programs_plan():
         THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL, building_model=BUILDING_MODEL
     )
     tank = optimizer._tank_setting(data)
-    result, chosen = optimizer._solve_with_zone(data, tank, time.monotonic() + 60)
+    result, chosen, relaxed = optimizer._solve_with_zone(
+        data, tank, time.monotonic() + 60
+    )
     planned = (
         tuple(int(on) for on in result.space_schedule),
         tuple(on for on, _ in chosen),
         tuple(on for _, on in chosen),
     )
-    plan, cost, held = optimizer._search(data, tank, time.monotonic() + 5, planned)
+    plan, cost, held = optimizer._search(
+        data, tank, time.monotonic() + 5, planned, relaxed
+    )
 
     assert plan is not None
     assert cost <= result.objective_value + (PLAN_HOLD_EUR if held else 1e-6)
@@ -1697,10 +1717,8 @@ def test_the_tanks_start_up_follows_the_outdoor_temperature():
     there - more short when colder; without a forecast, the single ramp."""
 
     cop_model = replace(
-        COP_MODEL,
+        _tank_heat(COP_MODEL, 5400.0, 50.0),
         start_ramp_seconds=884.0,
-        q_in_at_zero_outdoor_w=5400.0,
-        q_in_per_outdoor_w_per_k=50.0,
         start_shortfall_at_zero_outdoor_j=1100.0 * 3600.0,
         start_shortfall_per_outdoor_j_per_k=-17.0 * 3600.0,
     )
@@ -2322,6 +2340,184 @@ def test_a_rest_rooms_loops_open_while_it_is_below_its_setpoint_in_the_plans_own
     assert np.any(on & np.isclose(flow, 16.0) & (drift_k < headroom_k))
 
 
+def test_the_search_prices_the_programs_plan_as_it_is_kept():
+    """The search prices the program's plan through the loops its own runs
+    leave open, as the plan is kept: left alone, a rest room stayed open all
+    run and a run going on too long looked the cheaper (real data, 18 Dec 2026:
+    5 ct)."""
+
+    steps = 48
+    share = TWO_NODE.living_area_fraction
+    off = (0,) * steps
+    plan = (tuple(int(8 <= k < 28) for k in range(steps)), off, off)
+    data = _cold_day(
+        steps=steps,
+        outdoor_temperature_forecast=(12.0,) * steps,
+        zone_state=_zone_state(19.5, 20.5),
+        zone_minimum_temperature=(17.0,) * steps,
+        zone_loop_flows=((share, 16.0), (1.0, 18.0)),
+        zone_rest_rooms=((1.0 - share, 0.05, 1.0),),
+        previous_space_on=plan[0],
+    )
+    optimizer = MPCOptimizer(
+        THERMAL_MODEL,
+        MPCConfig(),
+        cop_model=COP_MODEL,
+        building_model=TWO_NODE,
+        floor_circuit_model=replace(HEATING, pipe_ua_w_per_k=480.0, flow_lpm=18.0),
+        space_cop_model=COP_MODEL,
+    )
+    tank = optimizer._tank_setting(data)
+    searched, cost, _ = optimizer._search(data, tank, time.monotonic(), plan)
+
+    assert searched == plan
+    assert cost == pytest.approx(
+        optimizer._held_result(data, tank, plan).objective_value, abs=1e-4
+    )
+
+
+def test_the_search_moves_heat_from_today_to_tomorrow():
+    """A plan that heats on today and too short tomorrow is put right by the
+    search itself, tomorrow's run grown for today's: with moves on today's
+    runs only, every solve after held such a plan (replay of 14 Dec 2026)."""
+
+    num_steps = 96
+    off = (0,) * num_steps
+    # The day turns at step 48; the next one is to be as warm as this one.
+    data = _cold_day(
+        steps=num_steps,
+        outdoor_temperature_forecast=(12.0,) * num_steps,
+        zone_state=_zone_state(20.0, 20.5),
+        zone_target_temperature=(20.0,) * num_steps,
+        zone_minimum_temperature=(17.0,) * num_steps,
+        zone_maximum_temperature=(20.5,) * num_steps,
+        zone_local_day=tuple(int(k >= 48) for k in range(num_steps)),
+    )
+    optimizer = MPCOptimizer(
+        THERMAL_MODEL,
+        MPCConfig(),
+        cop_model=COP_MODEL,
+        building_model=TWO_NODE,
+        floor_circuit_model=HEATING,
+        space_cop_model=COP_MODEL,
+    )
+    tank = optimizer._tank_setting(data)
+    long = (
+        tuple(int(8 <= k < 32 or 60 <= k < 64) for k in range(num_steps)),
+        off,
+        off,
+    )
+    data = replace(data, previous_space_on=long[0])
+    plan, cost, _ = optimizer._search(data, tank, time.monotonic() + 10, long)
+
+    assert sum(plan[0][:48]) < sum(long[0][:48])
+    assert sum(plan[0][48:]) > sum(long[0][48:])
+    assert cost < optimizer._held_result(data, tank, long).objective_value
+
+
+def test_a_plan_is_carried_on_without_the_program(monkeypatch):
+    """Without the program the previous plan is priced, moved where that is
+    cheaper and kept; a plan that misses the zone's band is the program's to
+    solve after all."""
+
+    num_steps = 48
+    data = _cold_day(
+        steps=num_steps,
+        outdoor_temperature_forecast=(12.0,) * num_steps,
+        zone_state=_zone_state(20.0, 20.5),
+        zone_minimum_temperature=(17.0,) * num_steps,
+    )
+    optimizer = MPCOptimizer(
+        THERMAL_MODEL,
+        MPCConfig(),
+        cop_model=COP_MODEL,
+        building_model=TWO_NODE,
+        floor_circuit_model=HEATING,
+        space_cop_model=COP_MODEL,
+    )
+    solved = optimizer.solve(data)
+    programs = []
+    program = MPCOptimizer._solve_with_zone
+
+    def counted(self, *args):
+        programs.append(args)
+        return program(self, *args)
+
+    monkeypatch.setattr(MPCOptimizer, "_solve_with_zone", counted)
+    previous = replace(
+        data,
+        previous_space_on=tuple(solved.space_schedule),
+        previous_tank_on=tuple(solved.schedule),
+    )
+    carried = optimizer.solve(previous, program=False)
+
+    assert not programs
+    assert carried.objective_value <= solved.objective_value + PLAN_HOLD_EUR
+
+    # Found, but short of a promise, or not holding any more: no plan to
+    # carry on.
+    held = MPCOptimizer._held_result
+
+    for missed in ({"zone_below_band_k": 0.2}, {"tank_below_band_k": 0.2}, None):
+        programs.clear()
+
+        def missing(self, *args, missed=missed):
+            if programs:
+                return held(self, *args)
+
+            return missed and replace(held(self, *args), **missed)
+
+        monkeypatch.setattr(MPCOptimizer, "_held_result", missing)
+        again = optimizer.solve(previous, program=False)
+
+        assert len(programs) == 1
+        assert max(again.zone_below_band_k, again.tank_below_band_k) < 1e-3
+
+
+def test_a_run_too_long_is_shortened_before_the_time_goes_into_the_seeds(monkeypatch):
+    """The small moves on the program's plan come before the search's own
+    starting plans, whose tank plans take a slow host all the time it has: at
+    its time limit every morning, it moved nothing (18 Dec 2026). The clock
+    here runs out at the first of those tank plans."""
+
+    num_steps = 48
+    off = (0,) * num_steps
+    long = (tuple(int(4 <= k < 40) for k in range(num_steps)), off, off)
+    data = _cold_day(
+        steps=num_steps,
+        outdoor_temperature_forecast=(12.0,) * num_steps,
+        zone_state=_zone_state(20.0, 20.5),
+        zone_minimum_temperature=(17.0,) * num_steps,
+        zone_maximum_temperature=(20.5,) * num_steps,
+        previous_space_on=long[0],
+    )
+    optimizer = MPCOptimizer(
+        THERMAL_MODEL,
+        MPCConfig(),
+        cop_model=COP_MODEL,
+        building_model=TWO_NODE,
+        floor_circuit_model=HEATING,
+        space_cop_model=COP_MODEL,
+    )
+    tank = optimizer._tank_setting(data)
+    clock = [0.0]
+
+    # No seed is of any use: the tank heated throughout.
+    def slow_seed(plan):
+        clock[0] = 1.0
+        return ((1, 1),) * num_steps
+
+    monkeypatch.setattr(
+        optimizer_module, "time", SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    monkeypatch.setattr(optimizer_module, "_runs", slow_seed)
+    plan, cost, _ = optimizer._search(data, tank, 0.5, long, [1.0] * num_steps)
+    kept = optimizer._held_result(data, tank, long).objective_value
+
+    assert cost < kept - 0.01
+    assert 0 < sum(plan[0]) < sum(long[0])
+
+
 @pytest.mark.parametrize(
     ("zone_steps", "feasible"), [(1, False), (2, False), (3, False), (4, True)]
 )
@@ -2740,9 +2936,7 @@ def test_the_floor_is_planned_no_further_than_the_compressor_gives():
             .space_heat_w
         )
 
-    small = replace(
-        COP_MODEL, q_in_at_zero_outdoor_w=2000.0, q_in_per_outdoor_w_per_k=60.0
-    )
+    small = _tank_heat(COP_MODEL, 2000.0, 60.0)
     most_w = small.heat_input_w(np.asarray(data.outdoor_temperature_forecast))
 
     assert (heat(COP_MODEL) > most_w + 1.0).any()
@@ -3261,9 +3455,7 @@ def test_a_colder_day_heats_the_tank_slower():
 
     target = [10.0] * len(SOLAR_FORECAST_W)
     target[18] = 45.0
-    cop_model = replace(
-        COP_MODEL, q_in_at_zero_outdoor_w=3000.0, q_in_per_outdoor_w_per_k=60.0
-    )
+    cop_model = _tank_heat(COP_MODEL, 3000.0, 60.0)
 
     def run_steps(outdoor_c: float) -> int:
         return sum(
@@ -4065,6 +4257,53 @@ def test_a_run_under_way_is_planned_on_the_rest_of_its_ramp():
     )
 
 
+def test_a_start_from_rest_plans_its_own_defrost_in_its_ramp():
+    """A start from rest is expected to defrost in its start-up (see
+    HeatPumpCOPModel.start_defrost_j): its ramp is longer by that heat, for a
+    run three minutes in too - not after a defrost, whose restart repeats a
+    share of a start without one, nor past the start-up without one."""
+
+    cop = replace(
+        _tank_heat(COP_MODEL, 6000.0),
+        start_shortfall_at_zero_outdoor_j=1.2 * 3.6e6,
+        defrost_heat_j=0.55 * 3.6e6,
+        start_defrost_max=1.0,
+        start_defrost_half_outdoor_c=12.0,
+    )
+    clear = replace(cop, start_defrost_max=0.0)
+    outdoor = (5.0,) * len(SOLAR_FORECAST_W)
+
+    def heat_w(model: HeatPumpCOPModel, **current) -> float:
+        data = _make_input(outdoor_temperature_forecast=outdoor, **current)
+
+        return (
+            MPCOptimizer(THERMAL_MODEL, MPCConfig(), cop_model=model)
+            ._tank_setting(data)
+            .heat_w[0]
+        )
+
+    ramp_s = THERMAL_MODEL.ramp_seconds_at(cop, 5.0)
+    assert ramp_s - THERMAL_MODEL.ramp_seconds_at(clear, 5.0) == pytest.approx(
+        2.0 * cop.start_defrost_j(5.0) / cop.heat_input_w(5.0)
+    )
+    assert THERMAL_MODEL.ramp_seconds_at(cop, 5.0, start_defrost=False) == (
+        THERMAL_MODEL.ramp_seconds_at(clear, 5.0)
+    )
+
+    starting = dict(boiler_on_current=True, compressor_elapsed_hours=0.05)
+    assert heat_w(cop, **starting) < heat_w(clear, **starting)
+
+    for under_way in (
+        dict(boiler_on_current=True, compressor_elapsed_hours=0.3),
+        dict(
+            boiler_on_current=True,
+            compressor_elapsed_hours=1.0,
+            defrost_ended_hours=0.0,
+        ),
+    ):
+        assert heat_w(cop, **under_way) == pytest.approx(heat_w(clear, **under_way))
+
+
 def test_a_tank_a_tenth_short_of_its_target_starts_no_run():
     """Within its band a target is comfort traded against a run: a tenth of
     a degree short is not worth a start, two degrees are (see
@@ -4333,8 +4572,9 @@ def test_a_start_meets_the_floor_the_plan_has_warmed():
     plan = (tuple(int(4 <= k < 16) for k in range(48)), off, off)
     searched, cost, _ = optimizer._search(data, tank, time.monotonic(), plan)
 
+    # To 0.01 ct: HiGHS's own LP tolerances part the two by 1e-5 EUR (1.16).
     assert cost == pytest.approx(
-        optimizer._held_result(data, tank, searched).objective_value, abs=1e-6
+        optimizer._held_result(data, tank, searched).objective_value, abs=1e-4
     )
 
 

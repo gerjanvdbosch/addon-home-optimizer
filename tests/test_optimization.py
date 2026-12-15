@@ -1757,6 +1757,57 @@ def test_a_failed_plan_follows_the_previous_one_from_this_quarter_hour():
     assert loaded.schedule.building.stopped == START
 
 
+def test_the_program_plans_anew_only_where_something_moved():
+    """The program - minutes of it - on another forecast, configuration, mode
+    or horizon, without a plan in force, and for a run the plan does not have;
+    else the plan is only carried on. New readings alone are no reason."""
+
+    # The configuration's prices standing in for all of it.
+    config = PricesConfig()
+    state = State()
+    state.forecast.open_meteo.temperature = [SeriesPoint(time=START, value=5.0)]
+    basis = Optimization.plan_basis(state, config, TIMES, False)
+    state.plan = Plan(
+        made=START,
+        times=TIMES,
+        result=MPCResult(
+            schedule=(0, 0, 0, 1),
+            temperatures=TEMPERATURES,
+            electrical_power_w=(0.0,) * 4,
+            heat_w=(0.0,) * 4,
+            objective_value=1.0,
+            termination_condition="optimal",
+            space_schedule=(0, 0, 1, 0),
+        ),
+        basis=basis,
+    )
+    # As state.json holds it.
+    state = State.model_validate(json.loads(json.dumps(state.model_dump(mode="json"))))
+
+    def due(plan=state.plan, basis=basis, times=TIMES, tank=False, zone=False):
+        return Optimization.program_due(plan, basis, times, tank, zone)
+
+    state.measurements.solar = [SeriesPoint(time=START, value=100.0)]
+    assert Optimization.plan_basis(state, config, TIMES, False) == basis
+    assert not due()
+    assert due(plan=None)
+    assert due(times=[TIMES[-1] + timedelta(minutes=15)])
+
+    # A run by hand, two quarter hours ahead of the plan's; one the plan has
+    # next is only early.
+    assert due(zone=True)
+    assert not due(times=TIMES[1:], zone=True)
+    # Hot water where the plan has the floor: 14 Dec 2026, replayed colder.
+    assert due(times=TIMES[1:], tank=True)
+
+    other = config.model_copy(update={"export": 0.01})
+    assert due(basis=Optimization.plan_basis(state, other, TIMES, False))
+    assert due(basis=Optimization.plan_basis(state, config, TIMES, True))
+    assert due(basis=Optimization.plan_basis(state, config, TIMES[:-1], False))
+    state.forecast.open_meteo.temperature[0].value = 4.0
+    assert due(basis=Optimization.plan_basis(state, config, TIMES, False))
+
+
 def test_the_status_says_which_plan_is_in_force_and_why_the_last_failed():
     optimization, home_assistant = _status_optimization()
 
@@ -1796,8 +1847,9 @@ def test_the_status_says_which_plan_is_in_force_and_why_the_last_failed():
 def test_the_days_defrosts_are_measured_and_expected():
     """Today's defrosts: those measured since midnight and those the plan's
     runs expect on, each mode at its own model at the step's outdoor
-    temperature; tomorrow's expected - with the hours the coil frosts and
-    the heat the defrosts take back."""
+    temperature, the tank's start from rest its start-up's by its chance;
+    tomorrow's expected - with the hours the coil frosts and the heat the
+    defrosts take back."""
 
     frosting = HeatPumpCOPModel(
         0.45,
@@ -1807,6 +1859,8 @@ def test_the_days_defrosts_are_measured_and_expected():
         frost_share_outdoor_c=(0.0, 4.0),
         frost_shares=(1.0, 0.0),
         defrost_heat_j=1.8e6,
+        start_defrost_max=0.5,
+        start_defrost_half_outdoor_c=4.0,
     )
     times = [START + timedelta(hours=h) for h in (0, 1, 24)]
     result = SimpleNamespace(
@@ -1819,6 +1873,8 @@ def test_the_days_defrosts_are_measured_and_expected():
         outdoor_temperature_forecast=(0.0, 2.0, 8.0),
         first_step_hours=None,
         zone_cooling=False,
+        boiler_on_current=False,
+        space_on_current=False,
     )
     optimizer = SimpleNamespace(
         config=MPCConfig(), cop_model=frosting, space_cop_model=frosting
@@ -1850,8 +1906,9 @@ def test_the_days_defrosts_are_measured_and_expected():
     )
 
     # A quarter hour of the tank at 0 degC (1.2/h, frosting all of it) and
-    # one of the floor at 2 degC (half): 0.3 + 0.15; at 8 degC none.
-    expected = 0.25 * 1.2 + 0.25 * 0.6
+    # one of the floor at 2 degC (half): 0.3 + 0.15; at 8 degC none. The
+    # tank starts from rest: its start-up defrosts by its chance at 0 degC.
+    expected = 0.25 * 1.2 + 0.25 * 0.6 + frosting.start_defrost_chance(0.0)
     state_, attributes = published[Optimization.DEFROSTS_ENTITY.format("today")]
     measured = sum(
         1
