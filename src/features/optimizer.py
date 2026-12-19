@@ -320,6 +320,52 @@ class TankSetting(TankDynamics):
     # the tank cannot start in the first step then.
     compressor_busy: bool
 
+    @property
+    def targets(self) -> list[bool]:
+        """Per step, whether its target asks anything of the tank: more than
+        it holds left alone, or than its surroundings (see plan_tank)."""
+
+        return [
+            required > min(floor, self.ambient_c)
+            for required, floor in zip(self.required_c, self.floor_c, strict=True)
+        ]
+
+    def may_begin(self, local_day: Sequence[int], cooling: bool) -> list[bool]:
+        """Per step, whether a block of the tank may begin: past its day's last
+        target not for another day's, which waits for its own day (user rule)
+        - unless that day leaves too little time before it.
+
+        Right after the evening's floor run a block needs no start of its own,
+        and the start saved (weight_switching) paid for a tank hotter than the
+        target by what it loses in a day: hot water at 22:00 to 54 degC, 2.7
+        kWh, for 46 at 18:00 the next day, 1.9 kWh then (real plan, 19 Dec
+        2026). Cooling, the hot water comes after the day's cooling, however
+        late that ends."""
+
+        begin = [True] * self.num_steps
+
+        if cooling or not local_day:
+            return begin
+
+        targets, ahead, waits = self.targets, None, False
+
+        for k in range(self.num_steps - 1, -1, -1):
+            if targets[k]:
+                ahead, waits = k, False
+            elif ahead is not None and local_day[k] != local_day[k + 1]:
+                tank_c = self.floor_c[k + 1]
+
+                for j in range(k + 1, ahead):
+                    decay, gain, passive = self.step(j)
+                    ramp = self.ramp[j] if j == k + 1 else 1.0
+                    tank_c = decay * tank_c + passive + gain * self.heat_w[j] * ramp
+
+                waits = tank_c >= self.required_c[ahead] + self.overshoot_c[ahead]
+
+            begin[k] = not waits
+
+        return begin
+
 
 @dataclass(frozen=True)
 class TankPlan:
@@ -494,10 +540,8 @@ def plan_tank(
     # above today's target rested until tomorrow's, which it then had to
     # heat for today (real data, 31 Oct 2026 13:45: the run planned on to
     # 55.4 degC, 15.9 K short the next evening).
-    targets = [
-        tank.required_c[k] > min(tank.floor_c[k], tank.ambient_c)
-        for k in range(num_steps)
-    ]
+    targets = tank.targets
+    may_begin = tank.may_begin(local_day, cooling)
     # A block heats for its own day's target: past that day's last, the next
     # is another day's hot water, a block of its own. A run under way past
     # its target - one the heat pump started, or run on past its target -
@@ -814,6 +858,7 @@ def plan_tank(
             if (
                 (count >= min_off or (k == 0 and from_zone[0]))
                 and k >= tank.idle_steps
+                and may_begin[k]
                 and not (k == 0 and tank.compressor_busy and cooling)
                 and heat_pump_free[k]
             ):
@@ -2901,6 +2946,7 @@ class MPCOptimizer:
         # start draws the start's measured power (start_step_power_w). Cooling
         # hands over to no tank (see _add_space_heating).
         model.tank_start = pyo.Var(model.K, bounds=(0.0, 1.0))
+        may_begin = tank.may_begin(data.zone_local_day, data.zone_cooling)
         model.tank_handover = pyo.Var(model.K, bounds=(0.0, 1.0))
 
         for k in range(num_steps):
@@ -2937,6 +2983,9 @@ class MPCOptimizer:
             model.start_exact.add(
                 model.tank_start[k] >= model.boiler_on[k] - previous_on
             )
+
+            if not may_begin[k]:
+                model.tank_start[k].fix(0.0)
 
         # A DHW run is finished in one block, never resumed after the zone
         # within the same compressor run (user rule): tank_in_run marks that

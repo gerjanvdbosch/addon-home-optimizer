@@ -594,6 +594,78 @@ def test_a_run_under_way_with_no_target_left_today_leaves_tomorrows_its_own():
     assert plan.temperatures[-2] >= 45.0 - tank.band_k
 
 
+def _evening_input(target_step: int, **overrides) -> tuple[MPCInput, int]:
+    """A floor run under way this evening, the tank warm enough for today; a
+    target at `target_step`, tomorrow."""
+
+    num_steps = len(SOLAR_FORECAST_W)
+    tomorrow = num_steps // 2
+    target = [10.0] * num_steps
+    target[target_step] = 45.0
+
+    return _zone_input(
+        solar_forecast_w=[0.0] * num_steps,
+        target_temperature_top=tuple(target),
+        zone_local_day=tuple(int(k >= tomorrow) for k in range(num_steps)),
+        space_on_current=True,
+        space_elapsed_hours=2.0,
+        **overrides,
+    ), tomorrow
+
+
+def test_tomorrows_hot_water_waits_for_tomorrow():
+    """Handed over from the evening's floor run the tank needs no start, which
+    paid for heating it hotter tonight for tomorrow's target: it waits for its
+    own day, also where the previous plan had it tonight (real plan, 19 Dec
+    2026)."""
+
+    num_steps = len(SOLAR_FORECAST_W)
+    zone_on = (1,) * 4 + (0,) * (num_steps - 4)
+    data, tomorrow = _evening_input(
+        num_steps - 1,
+        previous_space_on=zone_on,
+        previous_tank_on=(0,) * 4 + (1,) * 6 + (0,) * (num_steps - 10),
+    )
+    optimizer = MPCOptimizer(
+        THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL, building_model=BUILDING_MODEL
+    )
+    tank = optimizer._tank_setting(data)
+    alone = plan_tank(tank, zone_on, local_day=data.zone_local_day)
+
+    # Without days to tell apart, tonight: the start saved.
+    assert any(plan_tank(tank, zone_on).heat_pump_w[:tomorrow])
+    assert not any(alone.heat_pump_w[:tomorrow])
+
+    for program in (True, False):
+        result = optimizer.solve(data, program=program)
+
+        assert not any(result.schedule[:tomorrow])
+        assert any(result.schedule[tomorrow:])
+        assert result.tank_below_band_k == pytest.approx(0.0, abs=1e-3)
+
+
+def test_hot_water_due_early_tomorrow_is_made_the_evening_before():
+    """A target too soon after midnight to be met from then on."""
+
+    num_steps = len(SOLAR_FORECAST_W)
+    data, tomorrow = _evening_input(num_steps // 2 + 1)
+    tank = MPCOptimizer(THERMAL_MODEL, MPCConfig())._tank_setting(data)
+    plan = plan_tank(tank, local_day=data.zone_local_day)
+
+    assert any(plan.heat_pump_w[:tomorrow])
+    assert plan.temperatures[tomorrow + 1] >= 45.0 - tank.band_k
+
+
+def test_cooling_leaves_the_evening_to_the_hot_water():
+    """The day's cooling comes first, however late it ends."""
+
+    data, _ = _evening_input(len(SOLAR_FORECAST_W) - 1)
+    tank = MPCOptimizer(THERMAL_MODEL, MPCConfig())._tank_setting(data)
+
+    assert all(tank.may_begin(data.zone_local_day, True))
+    assert not all(tank.may_begin(data.zone_local_day, False))
+
+
 def test_a_tank_plan_after_another_is_the_plan_made_afresh():
     """plan_tank keeps the values of its last plan past where the zones
     differ: the plan around a zone is the same after any other - also after
