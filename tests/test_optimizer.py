@@ -4206,6 +4206,37 @@ def test_after_a_draw_the_planned_sensors_start_at_both_readings():
     )
 
 
+def test_an_emptied_tanks_sensors_warm_from_the_hot_water_above():
+    """Both sensors in the cold side of the front, the bottom at the mains:
+    conduction warms them overnight, though the tank gains no heat (real data,
+    23 December 2026: 23.0/12.5 degC read, 23.75/15.0 nine hours on)."""
+
+    steps = 36
+    data = _make_input(
+        current_temp_top=23.0,
+        current_temp_bottom=12.5,
+        ambient_temperature=20.5,
+        mains_water_temperature=11.7,
+        hot_water_c=46.6,
+    )
+    result = MPCResult(
+        schedule=(0,) * steps,
+        temperatures=(20.0,) * (steps + 1),
+        electrical_power_w=(0.0,) * steps,
+        heat_w=(0.0,) * steps,
+        objective_value=0.0,
+        termination_condition="optimal",
+    )
+
+    top, bottom = MPCOptimizer(THERMOCLINE_MODEL, MPCConfig()).sensor_temperatures(
+        data, result
+    )
+
+    assert (top[0], bottom[0]) == pytest.approx((23.0, 12.5), abs=0.01)
+    assert (top[-1], bottom[-1]) == pytest.approx((23.75, 15.0), abs=1.0)
+    assert np.all(np.diff(bottom) > 0.0)
+
+
 def test_no_planned_sensors_without_a_thermocline():
     result = MPCResult(
         schedule=(0,),

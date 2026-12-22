@@ -344,9 +344,9 @@ def _calibrated():
 
 
 def test_calibrate_fits_the_screed_against_its_own_fit_without_one(monkeypatch):
-    """The screed is read off the slabs of fits without one, the first
-    round's two, made from the same data - never off the saved model's - so
-    how often calibration has run does not change the model."""
+    """The screed is read off the slabs of a fit without one, made from the
+    same data - never off the saved model's - so how often calibration has
+    run does not change the model."""
 
     screed = (6.0e6, 1900.0, 1400.0)
     fitted_against = []
@@ -361,7 +361,7 @@ def test_calibrate_fits_the_screed_against_its_own_fit_without_one(monkeypatch):
 
     first = identifier.calibrate(df.copy())
 
-    assert fitted_against == [0.0, 0.0]
+    assert fitted_against == [0.0]
     assert (
         first.screed_capacity_j_per_k,
         first.screed_to_slab_w_per_k,
@@ -369,7 +369,35 @@ def test_calibrate_fits_the_screed_against_its_own_fit_without_one(monkeypatch):
     ) == screed
 
     assert vars(identifier.calibrate(df.copy())) == pytest.approx(vars(first))
-    assert fitted_against == [0.0] * 4
+    assert fitted_against == [0.0] * 2
+
+
+def test_calibrate_fits_the_windows_on_every_season_and_holds_them(monkeypatch):
+    """The windows' overnight opening shows on warm nights alone, which the
+    recency weights leave next to nothing of by winter: fitted first with
+    every day weighing the same, then held while the rest is fitted."""
+
+    monkeypatch.setattr(
+        _ShutWindows, "_fit_screed", lambda self, df: (6.0e6, 1900.0, 1400.0)
+    )
+    fits = []
+
+    def fit(self, train_df, plan, start, f_scale, half_life_days=None):
+        lower, _, upper = BuildingThermalIdentifier._bounds(self)
+        windows = list(self.WINDOW_PARAMETERS)
+        fits.append((half_life_days, (lower == upper)[windows].all()))
+        x = np.clip(start, *self._bounds()[::2])
+
+        return x, np.zeros_like(x), 0.0
+
+    monkeypatch.setattr(_ShutWindows, "_fit", fit)
+    _identifier().calibrate(_simulate(np.random.default_rng(14)))
+
+    assert all(
+        "window" in BuildingThermalIdentifier.PARAMETER_NAMES[index]
+        for index in BuildingThermalIdentifier.WINDOW_PARAMETERS
+    )
+    assert fits == [(np.inf, False), (None, True), (None, True)]
 
 
 def test_calibrate_recovers_known_parameters():
@@ -1431,6 +1459,10 @@ def test_forecast_takes_the_sky_ahead_from_the_pv_forecast():
         model,
         asleep_in_rest_fraction=1.0 - model.living_area_fraction,
         awake_in_living_fraction=model.living_area_fraction,
+        # No side walls, as the true house: the fit's traces of them would
+        # shade a sun grazing the facade.
+        extension_east_depth_ratio=0.0,
+        extension_west_depth_ratio=0.0,
     )
     df = df.copy()
     df["global_tilted_irradiance"] = df["direct_radiation"] + df["diffuse_radiation"]
@@ -1449,9 +1481,7 @@ def test_forecast_takes_the_sky_ahead_from_the_pv_forecast():
     ).to_numpy()
 
     assert lit.any()
-    # The sun with the occupants' heat in the room's air added back: twice,
-    # but for the extra beam the side walls take off a sun low along the
-    # facade (0.14% on late afternoons).
+    # The sun with the occupants' heat in the room's air added back: twice.
     np.testing.assert_allclose(
         sunnier.loc[lit, ["living_gain_w", "living_air_gain_w", "living_sun_w"]].sum(
             axis=1
@@ -1657,14 +1687,15 @@ def test_the_floors_heat_lands_only_under_the_loops_that_are_open():
 
 def test_a_plan_takes_the_loops_the_last_run_held_longest():
     """The rooms switch at a run's ends, one at a time: the last run's loops
-    are the set it held longest, at its flow then - not its last step, and
-    not an earlier run's."""
+    are the set it held longest, at its flow then - not its last step, not
+    an earlier run's, and not a lone step's after it."""
 
     columns = ["floor_open_living", "floor_open_rest", "floor_flow_lpm"]
     nan = (np.nan, np.nan, np.nan)
     every, two, bath = (0.5, 0.5, 18.0), (0.5, 0.07, 16.0), (0.0, 0.07, 9.0)
     zone = pd.DataFrame(
-        [two, two, two, nan, every, every, two, two, two, bath, nan], columns=columns
+        [two, two, two, nan, every, every, two, two, two, bath, nan, bath, nan],
+        columns=columns,
     )
 
     assert BuildingThermalIdentifier.last_run_loops(zone) == (0.5, 0.07, 16.0)

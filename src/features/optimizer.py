@@ -130,21 +130,19 @@ GRID_K = 0.2
 INFEASIBLE = 1e12
 
 
-# How fast the front a draw left in the tank relaxes towards the tank at rest
-# the plan's sensors are otherwise read from (h, see
-# MPCOptimizer.sensor_temperatures): conduction and the inlet's plume even it
-# out. Over 253 rests begun with a front (Sep-Oct 2026, sensors 15-min, the
-# mixed tank as measured): held to the next run, the sensors came out 0.05 K
-# off at once, 0.4-0.6 K an hour on, but 0.9/1.4 K (top/bottom) six hours on
-# against 0.8 K for the rest's fit; relaxing over 4 h, 0.05, 0.42/0.58,
-# 0.61/0.76 and 0.71/0.83 K at 0, 1, 3 and 6 h - as good or better at every
-# horizon, 2 h about the same. Over 171 draws (Jul-Nov 2026, the mixed tank
-# as measured, no draw since) 6 h did better than 4 h in both the older 60%
-# and the newer 40%: top 0.38/0.55/0.61 -> 0.34/0.46/0.51 K at 1, 3 and 6 h,
-# bottom 0.30/0.49/0.66 -> 0.30/0.48/0.64. The top alone wanted 8-12 h, the
-# bottom 4-6; the front's place and thickness relaxed apart did no better
-# consistently than together.
-FRONT_RELAXATION_HOURS = 6.0
+# How fast conduction thickens the front between the hot and the cold water of
+# a tank at rest (l2/h, see MPCOptimizer.sensor_temperatures): a front that
+# conducts stays a normal CDF, its thickness squared growing by twice this an
+# hour. Fitted on draw-free rests after draws (Jun-Dec 2026), 30 in the older
+# and the newer half alike: still water alone (1.45e-7 m2/s) gives 21 in a tank
+# of 0.2 m2 cross-section, its steel wall and slow currents along it the rest.
+# Over the newer half (308 starts) the sensors came out 0.26/0.36 K off
+# (top/bottom) 3 h on, 0.33/0.54 K at 6 h and 0.45/0.64 K at 9 h, against
+# 0.49/0.50, 0.75/0.68 and 0.94/0.83 K for a front relaxing over 6 h towards
+# one thickness. The cold water is held at the mains: warming to its
+# surroundings on the tank's standing loss as well, it put the bottom sensor
+# further off (0.61 against 0.53 K at 6 h).
+FRONT_DIFFUSIVITY_L2_PER_H = 30.0
 
 # How far a replan tries moving the zone's hand-over to the next tank block
 # (see MPCOptimizer._solve_with_zone), in steps: half an hour, earlier or
@@ -3918,9 +3916,10 @@ class MPCOptimizer:
         # to, cooled since on the standing loss (see MPCInput.hot_water_c):
         # with it both sensors give the front's place and thickness, as a
         # draw left it (see tank_front), and the plan's sensors start where
-        # they read. That front relaxes towards the tank at rest the hot
-        # water above is fitted to, over FRONT_RELAXATION_HOURS, and a run
-        # stirs it away.
+        # they read. Conduction thickens that front (see
+        # FRONT_DIFFUSIVITY_L2_PER_H) - an emptied tank's sensors, both in its
+        # cold side, warm from the hot water above them - until a run stirs it
+        # away.
         front = None
 
         if not data.boiler_on_current and data.hot_water_c is not None:
@@ -3965,18 +3964,30 @@ class MPCOptimizer:
         width_l = float(model.thermocline_width_l)
 
         if front is not None:
-            weight = np.exp(
-                -np.concatenate([[0.0], np.cumsum(hours)]) / FRONT_RELAXATION_HOURS
-            )
+            elapsed_h = np.concatenate([[0.0], np.cumsum(hours)])
             # Until the first run, which stirs it.
             stirred = next((k + 1 for k, on in enumerate(result.schedule) if on), None)
+            rest = np.arange(len(tank_c)) < (stirred or len(tank_c))
+            # Only draws move the front: what the plan's tank loses beyond its
+            # standing loss, mains water in for hot. The cold water is held at
+            # the mains (see FRONT_DIFFUSIVITY_L2_PER_H).
+            drawn_k = [
+                coasted(tank_c[k], step_hours) - tank_c[k + 1]
+                for k, step_hours in enumerate(hours)
+            ]
+            front_hot_c = hot_from(hot_now)
+            span_k = front_hot_c - mains_c
+            cold_share = (hot_now - front[0]) / span_k[0] + np.concatenate(
+                [[0.0], np.cumsum(drawn_k / span_k[:-1])]
+            )
 
-            if stirred is not None:
-                weight[stirred:] = 0.0
-
-            hot_c = hot_c + (hot_from(hot_now) - hot_c) * weight
-            mixed_c = tank_c + (front[0] - tank_c[0]) * weight
-            width_l = width_l + (front[1] - width_l) * weight
+            hot_c = np.where(rest, front_hot_c, hot_c)
+            mixed_c = np.where(rest, front_hot_c - cold_share * span_k, tank_c)
+            width_l = np.where(
+                rest,
+                np.sqrt(front[1] ** 2 + 2.0 * FRONT_DIFFUSIVITY_L2_PER_H * elapsed_h),
+                width_l,
+            )
 
         top_c, bottom_c = tank_sensor_temperatures(
             model, hot_c, mixed_c, mains_c, width_l
@@ -4609,7 +4620,8 @@ class MPCOptimizer:
 
                 heat_w, moved_w = 0.0, 0.0
 
-                if runs is not None and runs[k]:
+                # No loop open, no run (see shut below).
+                if runs is not None and runs[k] and living + rest > 0.0:
                     flow = flow_at(living + rest)
                     fraction = float(floor_living_fraction(living, rest, area_share))
                     heat_w = min(
@@ -5037,6 +5049,16 @@ class MPCOptimizer:
             float(floor_circuit_conductance_w_per_k(operating, living + rest, flow))
             for (living, rest), flow in zip(floor_open, flow_lpm, strict=True)
         ]
+        # With every loop shut no water runs through the floor: no heat to
+        # move, so no run - the heat pump stops on its flow. Real data, 22 Dec
+        # 2026: the last run went through the rest's loops alone, and a plan
+        # held to its runs warmed every rest room past its setpoint.
+        shut = [g <= 0.0 for g in conductance]
+
+        for k in range(num_steps):
+            if shut[k]:
+                model.space_on[k].fix(0)
+
         # The mode's own COP (EER) model, where runs have shown one. The heat
         # pump holds the supply it is given (its flow mode), so the plan
         # chooses it - heating only with that model: on a flat COP a warmer
@@ -5277,6 +5299,10 @@ class MPCOptimizer:
                 sink_on >= sink(k) - high * (1 - on),
             ):
                 model.zone_constraints.add(bound)
+
+            if shut[k]:
+                model.space_supply_c.append(sink(k))
+                continue
 
             if chosen:
                 # The supply is the plan's to choose - the setpoint is given to
@@ -5558,6 +5584,9 @@ class MPCOptimizer:
                 )
 
                 for k in range(num_steps):
+                    if shut[k]:
+                        continue
+
                     # The bias asks for more than the least only past the
                     # controller's least rise with the room at or below its
                     # target, which widens in the cold (4.6 kW at 0 degC, 18
@@ -5674,7 +5703,7 @@ class MPCOptimizer:
                 )
 
                 # Heating holds no supply of its own: its heat is the least's.
-                if not cooling:
+                if not cooling or shut[k] or shut[k + 1]:
                     continue
 
                 lo_k = supply_range(k)[0]

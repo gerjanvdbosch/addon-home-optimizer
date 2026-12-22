@@ -725,6 +725,9 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         # pipes' UA to it W/K), read off the floor's runs by calibrate (see
         # _fit_screed) and held through its last fit.
         self.screed: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        # The windows' overnight opening (see WINDOW_PARAMETERS), fitted on
+        # every season alike by calibrate and held through its later fits.
+        self.windows: np.ndarray | None = None
         # The living room's slab to the ground (see
         # BuildingConfig.ground_floor_rc), set by dataset(); none until then.
         self.ua_ground_w_per_k = 0.0
@@ -941,6 +944,10 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         "horizon_west_deg",
         "ua_wind_w_per_k_per_m_s",
     )
+    # The windows' overnight opening among them: how wide, on which days and
+    # between which hours (see BuildingThermalModel.ua_window_w_per_k). Not the
+    # wind's: a window ajar is there on every night of the year.
+    WINDOW_PARAMETERS = range(14, 20)
 
     @staticmethod
     def _parameters(model: BuildingThermalModel) -> np.ndarray:
@@ -1895,6 +1902,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         x: np.ndarray,
         df: pd.DataFrame,
         plan: tuple[list[tuple[int, int]], int, int],
+        half_life_days: float = FIT_HALF_LIFE_DAYS,
     ) -> np.ndarray:
         predicted, measured, _, rows = self._simulate_windows(x, df, plan)
 
@@ -1902,7 +1910,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         # residual by the square root, its square by the weight itself.
         time_ns = pd.to_datetime(df["time"], utc=True).astype("int64").to_numpy()
         age_days = (time_ns[-1] - time_ns[rows]) / 86400e9
-        weight = np.sqrt(0.5 ** (age_days / self.FIT_HALF_LIFE_DAYS))[:, None]
+        weight = np.sqrt(0.5 ** (age_days / half_life_days))[:, None]
 
         # Both thermometers, each in its own right: the rest of the house is
         # what pins down how the rooms share the dwelling's heat. A reading
@@ -2061,6 +2069,11 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             if not seen:
                 lower[index] = upper[index] = 0.0
 
+        # The windows' overnight opening held once fitted (see calibrate).
+        if self.windows is not None:
+            windows = list(self.WINDOW_PARAMETERS)
+            lower[windows] = upper[windows] = self.windows
+
         # No screed, no halves to it.
         if not self.screed[0]:
             lower[20] = upper[20] = 0.0
@@ -2138,17 +2151,16 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         # the spread as weighed, 0.074 K, the living room 0-3% worse.
         f_scale = self.SENSOR_RESOLUTION_K / np.sqrt(12.0)
 
-        # Robust from the initial values with the horizons open, each side's
-        # angle the data shows from there (see _horizon_scan), then robust
-        # again with only those sides free, from that fit and from the initial
-        # values with the angles as scanned - two fixed starts, so the same
-        # data gives the same model: from the first the fit can settle in a
-        # corner it does not leave, the air's capacity and the windows'
-        # closing hour at their bounds (real data to 6 Dec 2026: cost 1.710
-        # from it against 1.695 from the initial values, c_mass 12 against 25
-        # MJ/K). No least-squares fit first: it settled in that corner itself
-        # and took 95% of the time (real data to 14 Dec 2026: 203 s, the model
-        # the same to the digit; 9 weeks walk-forward the same).
+        # The windows' overnight opening (see WINDOW_PARAMETERS) first, on every
+        # season alike, and held from there: only warm nights show it, and to
+        # the fit below, weighing the newest weeks, they are 1-5% of the data
+        # by December (17-21% unweighted). Fitted there, its six parameters
+        # ran to their bounds (300 W/K, closed at 3 h) and took the thermal
+        # mass and the screed along: which of several minima the fit ended in
+        # hung on its start, from 19 Dec 2026 on c_mass 11 MJ/K under a screed
+        # at its 8400 W/K bound. Held, two starts gave one model on each of
+        # five dates 7-23 Dec, the screed 12-13.5 MJ/K at 930-1065 W/K.
+        # Then each side's horizon (see _horizon_scan), and the fit with it.
         # Twice: without a screed, then with the screed read off the slabs
         # that first fit estimates (see _fit_screed) - never off the saved
         # model's, so the same data gives the same model however often it
@@ -2161,52 +2173,32 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         # 0.068-0.086 against 0.069-0.092 K, runs 0.081-0.129 against
         # 0.082-0.125 K, the floor's heat 205-260 against 205-294 W, without
         # any screed 262-540 W), at 15-17 MJ/K and 700-1100 W/K.
-        # Each of the first round's two fits gives its own screed, and the
-        # model is refitted robustly with it from that fit:
-        # the first round's two lie close without a screed, and the screed
-        # read off the lower one can hold the second round in a corner the
-        # other's does not (real data to 14 Dec 2026: first round 1.6880
-        # against 1.6892, the air's capacity and the windows' closing hour at
-        # their bounds in the lower; its screed 5.4 MJ/K at its 8400 W/K bound
-        # held the refit there at 1.6882, the other's 11.3 MJ/K and 1220 W/K
-        # gave 1.6470). Only the robust refit, no second least-squares fit and
-        # scan: those took 95% of the time (386 s each on that data, the
-        # model the same to 0.1 of a standard error), and the refit from the
-        # initial values never came out lower (1.6614 and 1.6922).
         self.screed = (0.0, 0.0, 0.0)
         self.horizon_seen = (False, False)
-        x, _, _ = self._fit(train_df, plan, self._bounds()[1], f_scale)
+        self.windows = None
+        x, window_errors, _ = self._fit(
+            train_df, plan, self._bounds()[1], f_scale, half_life_days=np.inf
+        )
+        windows = list(self.WINDOW_PARAMETERS)
+        self.windows = x[windows]
         angles = self._horizon_scan(x, train_df, plan, f_scale)
         self.horizon_seen = (angles[0] > 0.0, angles[1] > 0.0)
         x[[23, 24]] = angles
-        initial = self._bounds()[1].copy()
-        initial[[23, 24]] = angles
-        fits = [
-            ((0.0, 0.0, 0.0), self._fit(train_df, plan, start, f_scale))
-            for start in (x, initial)
-        ]
-        refits = []
+        x, std_errors, cost = self._fit(train_df, plan, x, f_scale)
+        self.model = self._model_from_parameters(x)
+        self.screed = self._fit_screed(df)
 
-        for _, (x, _, _) in fits:
-            self.screed = (0.0, 0.0, 0.0)
-            self.model = self._model_from_parameters(x)
-            self.screed = self._fit_screed(df)
+        # Too few runs to read one off: the fit without it stands.
+        if self.screed[0]:
+            x, std_errors, cost = self._fit(train_df, plan, x, f_scale)
 
-            # Too few runs to read one off: the fit without it stands.
-            if self.screed[0]:
-                refits.append((self.screed, self._fit(train_df, plan, x, f_scale)))
-
-        self.screed, (x, std_errors, cost) = min(
-            refits or fits, key=lambda fit: fit[1][2]
-        )
+        std_errors[windows] = window_errors[windows]
         self.model = self._model_from_parameters(x)
         logger.info(
-            "Building thermal calibration: kept screed %.1f MJ/K at %.0f W/K, "
-            "cost %.4f (of %s)",
+            "Building thermal calibration: screed %.1f MJ/K at %.0f W/K, cost %.4f",
             self.screed[0] / 1e6,
             self.screed[1],
             cost,
-            ", ".join(f"{fit[1][2]:.4f}" for fit in refits or fits),
         )
 
         self.parameter_std_errors = dict(
@@ -2244,6 +2236,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         plan,
         start: np.ndarray,
         f_scale: float,
+        half_life_days: float = FIT_HALF_LIFE_DAYS,
     ) -> tuple[np.ndarray, np.ndarray, float]:
         """(parameters, their standard errors, the fit's cost) fitted with
         soft_l1 at f_scale within the current bounds (see _bounds), from the
@@ -2269,7 +2262,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
             )
 
         def residuals(x_free: np.ndarray) -> np.ndarray:
-            return self._window_residuals(full(x_free), train_df, plan)
+            return self._window_residuals(full(x_free), train_df, plan, half_life_days)
 
         def jacobian(x_free: np.ndarray) -> np.ndarray:
             return self._forward_jacobian(residuals, x_free, lower[free], upper[free])
@@ -3401,7 +3394,7 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         logger.info(
             "Building thermal calibration: a screed of %.1f MJ/K (%.0f kJ/m2K) on "
             "to the slabs at %.0f W/K, the pipes to it at UA %.0f W/K, over %d "
-            "runs (one per first-round fit, see calibrate)",
+            "runs",
             capacity / 1e6,
             capacity / floor_m2 / 1e3,
             down,
@@ -3789,18 +3782,24 @@ class BuildingThermalIdentifier(SystemIdentifier[BuildingThermalModel]):
         flow_lpm), the set it held longest and its flow then - or None
         without a run. Not now: the rooms close theirs between runs. Not its
         last step: the rooms switch at a run's ends, one at a time (26 Oct
-        2026: its last step had the bathroom alone open)."""
+        2026: its last step had the bathroom alone open). Nor a run of one
+        step, its start and end at once: a hot water run handed to the zone
+        for minutes, the living room's loop shut, held every later plan to
+        the rest's loops alone (21 Dec 2026)."""
 
         columns = ["floor_open_living", "floor_open_rest"]
         ran = zone[columns[0]].notna().to_numpy()
-        starts = ran & ~np.concatenate([[False], ran[:-1]])
-        run = zone[ran & (np.cumsum(starts) == starts.sum())]
+        run_of = np.cumsum(ran & ~np.concatenate([[False], ran[:-1]]))
+        lengths = pd.Series(run_of[ran]).value_counts()
+        longer = lengths.index[lengths > 1]
+
+        if longer.empty:
+            return None
+
+        run = zone[ran & (run_of == longer.max())]
         loops = list(
             zip(run[columns[0]].round(3), run[columns[1]].round(3), strict=True)
         )
-
-        if not loops:
-            return None
 
         # The longest held, the latest of equally long.
         held = max(reversed(loops), key=loops.count)

@@ -204,10 +204,11 @@ def tank_front(
     two readings, two unknowns. A draw thickens or sharpens the front, as
     it mixes at the inlet, which one thickness for every rest cannot follow
     (real data, 30 Oct 2026 after a shower: 42.5/27.0 degC read, the
-    thickness fitted over all rests put the top at 39.4). None where both
-    sensors are not inside the front - one in the hot water or the cold
-    reads where it lies no more than that it is past it - and without the
-    sensors' heights identified."""
+    thickness fitted over all rests put the top at 39.4). A sensor within a
+    sensor step of the hot water or the mains counts as a step from it: how
+    far past the front it lies it cannot show, and an emptied tank's bottom
+    sensor reads just that. None where the sensors show no front between them,
+    and without their heights identified."""
 
     span = hot_c - mains_c
     top_l, bottom_l = model.top_sensor_volume_l, model.bottom_sensor_volume_l
@@ -215,15 +216,9 @@ def tank_front(
     if span <= 0.0 or top_l is None or bottom_l is None:
         return None
 
+    margin = min(TANK_SENSOR_RESOLUTION_K / span, 0.5)
     shares = (np.array([top_c, bottom_c]) - mains_c) / span
-
-    # A share a sensor step from either end tells nothing of the front.
-    margin = TANK_SENSOR_RESOLUTION_K / span
-
-    if np.any(shares <= margin) or np.any(shares >= 1.0 - margin):
-        return None
-
-    top_z, bottom_z = ndtri(shares)
+    top_z, bottom_z = ndtri(np.clip(shares, margin, 1.0 - margin))
 
     if top_z <= bottom_z:
         return None
@@ -231,7 +226,11 @@ def tank_front(
     width_l = (top_l - bottom_l) / (top_z - bottom_z)
     cold_l = top_l - top_z * width_l
 
-    return hot_c - span * float(np.clip(cold_l / model.volume_l, 0.0, 1.0)), width_l
+    # A tank as good as mixed: its sensors' last step apart is no front.
+    if not 0.0 < cold_l < model.volume_l:
+        return None
+
+    return float(hot_c - span * cold_l / model.volume_l), float(width_l)
 
 
 # A start dead time was tried for this planning model and rejected: no heat into
