@@ -236,12 +236,42 @@ class Schedule(BaseModel):
     building: BuildingSchedule = Field(default_factory=BuildingSchedule)
 
 
+class Prices(BaseModel):
+    """What the grid charges and pays per quarter hour (EUR/kWh), over today
+    and tomorrow (see Optimization._save_prices)."""
+
+    import_: list[SeriesPoint[float]] = Field(default_factory=list)
+    export: list[SeriesPoint[float]] = Field(default_factory=list)
+    # The first quarter hour not published yet: from there on they are
+    # forecast. None where all are known, as of a fixed tariff.
+    forecast_from: datetime | None = None
+
+
+class HeatPumpMonth(BaseModel):
+    """The heat pump's runs over the finished days of a local month, added up
+    a day at a time (see Optimization.publish_month)."""
+
+    # The last day looked at, and how many of the days had known prices.
+    through: date
+    days: int = 0
+    electricity_kwh: float = 0.0
+    # The part of that electricity the own sun gave.
+    solar_kwh: float = 0.0
+    # Moved either way: into the house and the tank, or out of it cooling.
+    thermal_kwh: float = 0.0
+    cost_eur: float = 0.0
+    # The same electricity at each day's mean import price.
+    day_mean_eur: float = 0.0
+
+
 class State(BaseModel):
     updated: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     measurements: Measurements = Field(default_factory=Measurements)
     forecast: Forecast = Field(default_factory=Forecast)
     predictions: Predictions = Field(default_factory=Predictions)
     schedule: Schedule = Field(default_factory=Schedule)
+    prices: Prices = Field(default_factory=Prices)
+    month: HeatPumpMonth | None = None
     plan: Plan | None = None
 
     @field_validator("plan", mode="wrap")

@@ -644,6 +644,22 @@ def test_tomorrows_hot_water_waits_for_tomorrow():
         assert result.tank_below_band_k == pytest.approx(0.0, abs=1e-3)
 
 
+def test_the_schedules_off_is_no_hot_water_for_tonight():
+    """Between the targets the schedule asks 10 degC, which taps would draw a
+    tank left alone under: still nothing to heat for the evening before."""
+
+    num_steps = len(SOLAR_FORECAST_W)
+    data, tomorrow = _evening_input(
+        num_steps - 1,
+        tap_forecast_w=(3000.0,) * (num_steps // 2) + (0.0,) * (num_steps // 2),
+        mains_water_temperature=6.0,
+    )
+    tank = MPCOptimizer(THERMAL_MODEL, MPCConfig())._tank_setting(data)
+
+    assert tank.floor_c[tomorrow] < 10.0
+    assert not any(tank.may_begin(data.zone_local_day, False)[:tomorrow])
+
+
 def test_hot_water_due_early_tomorrow_is_made_the_evening_before():
     """A target too soon after midnight to be met from then on."""
 
@@ -2293,6 +2309,70 @@ def _heat(space_cop_model=COP_MODEL):
         floor_circuit_model=HEATING,
         space_cop_model=space_cop_model,
     ).solve(_cold_day(steps=48, zone_state=_zone_state(20.1, 21.8)))
+
+
+def test_negative_prices_leave_a_plan_that_draws_what_its_heat_takes():
+    """Paid to draw (EPEX below zero on a sunny spring day), the program had no
+    bound on the power and found no plan at all."""
+
+    steps = 24
+    cheap = range(8, 16)
+    result = MPCOptimizer(
+        THERMAL_MODEL,
+        MPCConfig(),
+        cop_model=COP_MODEL,
+        building_model=TWO_NODE,
+        floor_circuit_model=HEATING,
+        space_cop_model=COP_MODEL,
+    ).solve(
+        _cold_day(
+            steps=steps,
+            import_price_eur_per_kwh=tuple(
+                -0.05 if k in cheap else 0.25 for k in range(steps)
+            ),
+            export_price_eur_per_kwh=tuple(
+                -0.20 if k in cheap else 0.07 for k in range(steps)
+            ),
+        )
+    )
+    drawn_w = np.add(result.electrical_power_w, result.space_electrical_w)
+
+    assert any(result.space_schedule[k] for k in cheap)
+    assert np.array(result.electricity_step_kwh) == pytest.approx(
+        drawn_w * 0.25 / 1000.0, abs=1e-3
+    )
+
+
+def test_paid_to_draw_the_tank_starts_no_run_its_limit_leaves_no_room_for():
+    """Heated on to its limit, a second run's minimum runtime no longer fits
+    under it: between two grid points that start was taken as feasible, and
+    the plan found no step on from it."""
+
+    steps, limit_c, zone_from = 24, 45.0, 19
+    paid = range(9, 18)
+    optimizer = MPCOptimizer(
+        replace(THERMAL_MODEL, max_tank_temperature_c=limit_c),
+        MPCConfig(compressor_min_runtime_steps=4),
+        cop_model=COP_MODEL,
+    )
+    tank = optimizer._tank_setting(
+        _make_input(
+            solar_forecast_w=[0.0] * steps,
+            current_temp_top=21.0,
+            current_temp_bottom=21.0,
+            import_price_eur_per_kwh=tuple(
+                -0.05 if k in paid else 0.25 for k in range(steps)
+            ),
+            export_price_eur_per_kwh=tuple(
+                -0.20 if k in paid else 0.07 for k in range(steps)
+            ),
+            idle_elapsed_hours=5.0,
+        )
+    )
+    plan = plan_tank(tank, [int(k >= zone_from) for k in range(steps)])
+
+    assert any(plan.heat_pump_w)
+    assert max(plan.temperatures) <= limit_c + 1e-6
 
 
 def test_a_plan_takes_the_envelope_of_each_step():

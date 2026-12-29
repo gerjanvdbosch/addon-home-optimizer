@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -1597,6 +1598,7 @@ def test_the_day_costs_are_one_table_with_today_measured_and_planned(caplog):
     optimization.planned_energy = lambda *args: pd.concat(  # type: ignore[method-assign]
         [frame(today, 0.25, 0.0), frame(tomorrow, 1.0, 2.0, 9.0)]
     )
+    optimization.publish_month = lambda *args: None  # type: ignore[method-assign]
 
     with caplog.at_level("INFO", logger="app.optimization"):
         optimization.log_day_costs(  # type: ignore[arg-type]
@@ -1647,6 +1649,73 @@ def test_the_day_costs_are_one_table_with_today_measured_and_planned(caplog):
     assert (attributes["measured"], attributes["planned"]) == (5.0, None)
     assert (attributes["heating_cop"], attributes["dhw_cop"]) == (5.0, None)
     assert sensor("cop", "tomorrow")[0] == "4.50"
+
+
+def test_the_months_saving_adds_each_finished_day_once():
+    """Two quarter hours a day of 1 kWh, 4 kWh of heat: one heating, bought at
+    0.1, one cooling, half on own sun worth 0.08, against a day mean of 0.2 EUR/kWh.
+    A day without published prices is left out, not priced by a forecast, and
+    the 1st still shows the month before."""
+
+    sensor = SensorReference(entity_id="price", attribute="import")
+    config = SimpleNamespace(prices=SimpleNamespace(import_=sensor, export=0.08))
+    home_assistant = _RecordingHomeAssistant()
+    state = State()
+    optimization = Optimization(
+        loader=None,  # type: ignore[arg-type]
+        state_manager=SimpleNamespace(  # type: ignore[arg-type]
+            update_month=lambda month: setattr(state, "month", month)
+        ),
+        config_repository=None,  # type: ignore[arg-type]
+        models_path=Path("."),
+        home_assistant=home_assistant,  # type: ignore[arg-type]
+    )
+    unpublished = datetime(2026, 11, 2).date()
+    measured_days = []
+
+    def published(sensor, times):
+        known = to_local_time(times[0]).date() != unpublished
+        return np.full(len(times), 0.2 if known else np.nan)
+
+    def measured(config, state, now):
+        measured_days.append(to_local_time(now).date())
+        frame = pd.DataFrame(0.0, index=range(2), columns=Optimization.DAY_COLUMNS)
+        frame["heating"], frame["heating_heat"] = [1.0, 0.0], [4.0, 0.0]
+        frame["cooling"], frame["cooling_heat"] = [0.0, 1.0], [0.0, 4.0]
+        frame["import"], frame["solar"] = [1.0, 0.5], [0.0, 0.5]
+        return Optimization.costed(frame, [0.1, 0.1], [0.08, 0.08])
+
+    optimization._published = published  # type: ignore[method-assign]
+    optimization.measured_energy = measured  # type: ignore[method-assign]
+    optimization._price = lambda key, price, state, times: (0.2,) * len(times)  # type: ignore[method-assign]
+
+    def publish(day, month=11):
+        now = datetime(2026, month, day, 12).astimezone()
+        optimization.publish_month(config, state, now)  # type: ignore[arg-type]
+        return home_assistant.states[Optimization.MONTH_ENTITY]
+
+    # The 4th: the 1st to the 3rd finished, one a plan, then nothing more.
+    for _ in range(5):
+        value, attributes = publish(4)
+
+    assert [day.day for day in measured_days] == [1, 3]
+    assert state.month is not None and state.month.through.day == 3
+    cost = 0.1 + 0.5 * 0.1 + 0.5 * 0.08
+    assert value == f"{2 * (0.4 - cost):.2f}"
+    assert (attributes["month"], attributes["days"]) == ("2026-11", 2)
+    assert attributes["solar_percentage"] == 25
+    assert attributes["electricity_price"] == pytest.approx(cost / 2.0)
+    assert attributes["day_mean_price"] == pytest.approx(0.2)
+    assert attributes["saved_percentage"] == round(100 * (1 - cost / 0.4))
+    assert attributes["thermal_price"] == pytest.approx(cost / 8.0, abs=1e-4)
+
+    # The 1st is still about the month before, the 2nd starts a new one.
+    state.month = state.month.model_copy(
+        update={"through": datetime(2026, 11, 30).date()}
+    )
+    assert publish(1, month=12)[1]["month"] == "2026-11"
+    attributes = publish(2, month=12)[1]
+    assert (attributes["month"], attributes["days"]) == ("2026-12", 1)
 
 
 def test_the_planned_runs_are_listed_by_their_start():
@@ -1804,6 +1873,8 @@ def test_the_program_plans_anew_only_where_something_moved():
     assert due(basis=Optimization.plan_basis(state, other, TIMES, False))
     assert due(basis=Optimization.plan_basis(state, config, TIMES, True))
     assert due(basis=Optimization.plan_basis(state, config, TIMES[:-1], False))
+    # Tomorrow's prices published.
+    assert due(basis=Optimization.plan_basis(state, config, TIMES, False, TIMES[-1]))
     state.forecast.open_meteo.temperature[0].value = 4.0
     assert due(basis=Optimization.plan_basis(state, config, TIMES, False))
 

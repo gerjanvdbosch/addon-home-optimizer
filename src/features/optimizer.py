@@ -320,13 +320,14 @@ class TankSetting(TankDynamics):
 
     @property
     def targets(self) -> list[bool]:
-        """Per step, whether its target asks anything of the tank: more than
-        it holds left alone, or than its surroundings (see plan_tank)."""
+        """Per step, whether its target is hot water: warmer than the tank's
+        surroundings (see plan_tank). One below them is a schedule's off (10
+        degC between the evenings), also where taps would draw a tank left
+        alone under it: counted as a target at midnight, it let tomorrow
+        evening's hot water be made tonight (real plan, 29 Dec 2026: 22:45 to
+        54 degC, see may_begin)."""
 
-        return [
-            required > min(floor, self.ambient_c)
-            for required, floor in zip(self.required_c, self.floor_c, strict=True)
-        ]
+        return [required > self.ambient_c for required in self.required_c]
 
     def may_begin(self, local_day: Sequence[int], cooling: bool) -> list[bool]:
         """Per step, whether a block of the tank may begin: past its day's last
@@ -532,9 +533,8 @@ def plan_tank(
     # rests until the target it heated for comes - a step the tank left alone
     # misses its target in. Not to the end of that target: taps may draw a
     # tank below a long one, and heating again there is a new block's. A
-    # target counts where it asks anything of the tank: one the tank would
-    # miss left alone, or one above its surroundings even though the tank
-    # holds it now. Without the latter a run under way that took the tank
+    # target counts where it is above the tank's surroundings, even though the
+    # tank holds it now: otherwise a run under way that took the tank
     # above today's target rested until tomorrow's, which it then had to
     # heat for today (real data, 31 Oct 2026 13:45: the run planned on to
     # 55.4 degC, 15.9 K short the next evening).
@@ -800,8 +800,12 @@ def plan_tank(
                     j, w, beyond = action["between"]
                     value = values[state]
                     low, high = value[j], value[j + 1]
+                    # Nor where the warmer point has no way on: just under the
+                    # limit a run's minimum runtime no longer fits, and paid
+                    # to draw a plan heats up to there. On the cooler point
+                    # itself, but for rounding, that says nothing.
                     following = np.where(
-                        beyond,
+                        beyond | ((high >= INFEASIBLE / 2) & (w > 1e-6)),
                         INFEASIBLE,
                         np.where(
                             low >= INFEASIBLE / 2,
@@ -3723,7 +3727,12 @@ class MPCOptimizer:
                 )
                 running = running + moved_w / self._heat_w
 
-            model.active_power_constraint.add(model.draw_w[k] >= electrical_w)
+            # Paid to draw, the plan would book any draw above it: held to it.
+            if tank.export_price[k] < 0.0:
+                model.draw_kw[k].domain = pyo.Reals
+                model.active_power_constraint.add(model.draw_w[k] == electrical_w)
+            else:
+                model.active_power_constraint.add(model.draw_w[k] >= electrical_w)
 
             for s, (_, solar_w) in enumerate(solar_scenarios):
                 solar_available_w = max(0.0, float(solar_w[k]))
@@ -5282,6 +5291,7 @@ class MPCOptimizer:
         # domain.ecodan.setpoint_bias_k); without it nothing asks for that.
         at_least = not cooling and efficiency is not None
         steered = at_least and data.zone_auto_adaptive
+        export_eur_per_kwh = self.prices(data)[1]
 
         for k in range(num_steps):
             # The product stays exact for a binary 'on' however wide the
@@ -5395,19 +5405,36 @@ class MPCOptimizer:
                             start_power_w - draw_w(k, least_heat_w[k], reference_c)
                         ) * opened[k]
 
-                    for point_w in np.linspace(0.0, most_heat_w[k], 7):
+                    # Paid to draw, the plan would book any draw above the
+                    # tangents: held to the line through the least and the most
+                    # heat, exact at the least, where runs are planned.
+                    paid = export_eur_per_kwh[k] < 0.0
+                    span_w = max(most_heat_w[k] - least_heat_w[k], 1.0)
+
+                    for point_w in (
+                        (least_heat_w[k],)
+                        if paid
+                        else np.linspace(0.0, most_heat_w[k], 7)
+                    ):
+                        step_w = span_w if paid else 1.0
                         at_w = draw_w(k, point_w, reference_c)
-                        per_w = draw_w(k, point_w + 1.0, reference_c) - at_w
+                        per_w = (
+                            draw_w(k, point_w + step_w, reference_c) - at_w
+                        ) / step_w
                         per_k = (draw_w(k, point_w, reference_c + 0.1) - at_w) / 0.1
                         # Each tangent in its perspective, scaled by on: the
                         # same bound on or off, but a tighter relaxation for a
                         # step partly on (a heating day's solve 8.3 -> 6.1 s).
-                        model.zone_constraints.add(
-                            model.space_power_w[k]
-                            >= at_w * on
+                        power_w = (
+                            at_w * on
                             + per_w * (sign * model.q_space_w[k] - point_w * on)
                             + per_k * (sink_on - reference_c * on)
                             + start_w
+                        )
+                        model.zone_constraints.add(
+                            model.space_power_w[k] == power_w
+                            if paid
+                            else model.space_power_w[k] >= power_w
                         )
 
                 # A supply no colder than uninsulated pipes allow, so no more

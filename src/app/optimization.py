@@ -27,6 +27,7 @@ from domain.physics import (
 from domain.sensors import SensorReference
 from domain.state import (
     BaseloadHabit,
+    HeatPumpMonth,
     Plan,
     SeriesPoint,
     State,
@@ -90,6 +91,8 @@ class Optimization:
     # the hours the coil is expected to frost and the heat the defrosts take
     # back (see publish_defrosts).
     DEFROSTS_ENTITY = "sensor.home_optimizer_defrosts_{}"
+    # What the month's runs saved by their timing (see publish_month).
+    MONTH_ENTITY = "sensor.home_optimizer_saved_month"
     # Whether the plan in force was solved now, and when it was (see
     # publish_status).
     STATUS_ENTITY = "sensor.home_optimizer_status"
@@ -457,7 +460,7 @@ class Optimization:
                 )
             ),
             import_price_eur_per_kwh=import_price,
-            export_price_eur_per_kwh=export_price,
+            export_price_eur_per_kwh=self._at_most_import(export_price, import_price),
         )
         data = self._with_legionella(
             data, forecast_times, config.heat_pump.boiler, thermal_model, mpc_config
@@ -468,6 +471,14 @@ class Optimization:
         # publish_zone).
         dhw_only = MPCOptimizer(
             thermal_model=thermal_model, config=mpc_config, cop_model=cop_model
+        )
+        prices_forecast_from = self._save_prices(
+            config,
+            state,
+            forecast_times,
+            *dhw_only.prices(
+                dataclasses.replace(data, export_price_eur_per_kwh=export_price)
+            ),
         )
         optimizer, planned = dhw_only, data
         serving = False
@@ -533,7 +544,9 @@ class Optimization:
         # end) the hot water alone, as the zone must not take that plan down
         # with it. Published as the status either way (see publish_status).
         status, plan_time, reason = "OK", now, None
-        basis = self.plan_basis(state, config, forecast_times, planned.zone_cooling)
+        basis = self.plan_basis(
+            state, config, forecast_times, planned.zone_cooling, prices_forecast_from
+        )
 
         try:
             result = optimizer.solve(
@@ -713,8 +726,8 @@ class Optimization:
             config.heat_pump.states,
             self.state_manager.cooling(state, config),
         )
-        # Last, so it reads after what was published: the day's sensors, then
-        # its tables (see log_day_costs).
+        # Last, so it reads after what was published: the day's and month's
+        # sensors, then the tables (see log_day_costs).
         self.publish_defrosts(state, planned, result, optimizer, forecast_times, now)
         self.log_day_costs(
             config, state, planned, result, optimizer, forecast_times, now
@@ -737,11 +750,16 @@ class Optimization:
 
     @staticmethod
     def plan_basis(
-        state: State, config: Config, times: list[datetime], cooling: bool
+        state: State,
+        config: Config,
+        times: list[datetime],
+        cooling: bool,
+        prices_forecast_from: datetime | None = None,
     ) -> str:
         """What a plan's runs are chosen on, in short: the forecasts as
         published, the configuration - prices and wanted temperatures - the
-        mode, and where the horizon ends. Not the readings nor what is predicted from
+        mode, up to when dynamic prices are published (see _save_prices), and
+        where the horizon ends. Not the readings nor what is predicted from
         them, which drift every solve by less than a plan's runs answer to."""
 
         basis = (
@@ -749,6 +767,7 @@ class Optimization:
             config.model_dump_json(),
             times[-1].isoformat(),
             str(cooling),
+            str(prices_forecast_from),
         )
 
         return hashlib.sha256("".join(basis).encode()).hexdigest()
@@ -1169,6 +1188,37 @@ class Optimization:
 
         return False, None, max(0.0, (now - idle_start).total_seconds() / 3600.0)
 
+    @staticmethod
+    def _gone_by(times: list[datetime]) -> list[datetime]:
+        """The quarter hours from local midnight up to the first of `times`."""
+
+        step = timedelta(hours=MPCConfig().step_hours)
+        day_start = local_day_start(times[0]).astimezone(timezone.utc)
+
+        return [day_start + i * step for i in range((times[0] - day_start) // step)]
+
+    def _published(self, sensor: SensorReference, times: list[datetime]) -> np.ndarray:
+        """The prices the sensor has published at `times` (EUR/kWh), NaN where
+        none: whatever it publishes, the plan still runs."""
+
+        try:
+            published = self.loader.load(published_prices(sensor), times[0], times[-1])
+        except Exception as error:
+            logger.warning("No prices from %s: %s", sensor.entity_id, error)
+            published = pd.DataFrame()
+
+        if "price" not in published.columns:
+            return np.full(len(times), np.nan)
+
+        return on_quarters(
+            pd.Series(
+                published["price"].to_numpy(dtype=float),
+                index=pd.DatetimeIndex(published["time"]),
+            ),
+            times,
+            PRICE_PERIOD,
+        )
+
     def _price(
         self,
         key: Literal["import", "export"],
@@ -1209,28 +1259,18 @@ class Optimization:
             )
             return ()
 
-        # Whatever the sensor publishes, the plan still runs: on flat prices.
-        try:
-            published = self.loader.load(published_prices(sensor), times[0], times[-1])
-        except Exception as error:
-            logger.warning("No prices from %s: %s", sensor.entity_id, error)
-            published = pd.DataFrame()
-
-        def series(index, values) -> pd.Series:
-            return pd.Series(
-                np.asarray(values, dtype=float), index=pd.DatetimeIndex(index)
-            )
+        # From midnight on: the forecast takes its level from the whole of
+        # today's prices (see features.price.predict_price).
+        day = [*self._gone_by(times), *times]
 
         def points(points: list[SeriesPoint]) -> pd.Series:
-            return series([p.time for p in points], [p.value for p in points])
+            return pd.Series(
+                np.array([p.value for p in points], dtype=float),
+                index=pd.DatetimeIndex([p.time for p in points]),
+            )
 
-        prices = on_quarters(
-            series(published["time"], published["price"])
-            if "price" in published.columns
-            else pd.Series(dtype=float),
-            times,
-            PRICE_PERIOD,
-        )
+        day_prices = self._published(sensor, day)
+        prices = day_prices[-len(times) :]
         missing = np.isnan(prices)
 
         if not missing.any():
@@ -1242,13 +1282,14 @@ class Optimization:
         if identifier.model is not None:
             forecast = predict_price(
                 identifier.model,
-                times,
-                on_quarters(points(state.forecast.solcast.p50), times, SOLCAST_PERIOD)
+                day,
+                on_quarters(points(state.forecast.solcast.p50), day, SOLCAST_PERIOD)
                 / 1000.0,
                 on_quarters(
-                    points(state.forecast.open_meteo.wind_speed), times, WIND_PERIOD
+                    points(state.forecast.open_meteo.wind_speed), day, WIND_PERIOD
                 ),
-            )
+                day_prices,
+            )[-len(times) :]
         elif not missing.all():
             forecast = np.full(len(times), np.nanmean(prices))
         else:
@@ -1268,6 +1309,65 @@ class Optimization:
         )
 
         return tuple(np.where(missing, forecast, prices).tolist())
+
+    @staticmethod
+    def _at_most_import(
+        export_price: tuple[float, ...], import_price: tuple[float, ...]
+    ) -> tuple[float, ...]:
+        """The export price as the plan takes it: a supplier's bonus on solar
+        can lift it over the import (Zonneplan's 10% between sunrise and
+        sunset, under net metering until 2027 and in a price spike after),
+        where the plan would import to earn (see
+        MPCConfig.export_price_eur_per_kwh)."""
+
+        import_price = import_price or (
+            (MPCConfig.import_price_eur_per_kwh,) * len(export_price)
+        )
+
+        return tuple(
+            min(export, bought)
+            for export, bought in zip(export_price, import_price, strict=False)
+        )
+
+    def _save_prices(
+        self,
+        config: Config,
+        state: State,
+        times: list[datetime],
+        import_price: tuple[float, ...],
+        export_price: tuple[float, ...],
+    ) -> datetime | None:
+        """The plan's prices into the state, after those of today's quarters
+        gone by. Read apart: together, a stand-in mean (see _price) would take
+        the hours gone by into the plan. Returns the first quarter hour not
+        published yet (see Prices.forecast_from)."""
+
+        past = self._gone_by(times)
+        prices = config.prices
+
+        # None at midnight; without any published the plan's flat price.
+        if past:
+            import_price = (
+                self._price("import", prices.import_, state, past)
+                or (MPCConfig.import_price_eur_per_kwh,) * len(past)
+            ) + import_price
+            export_price = (
+                self._price("export", prices.export, state, past)
+                or (MPCConfig.export_price_eur_per_kwh,) * len(past)
+            ) + export_price
+
+        day = [*past, *times]
+        forecast_from = None
+
+        # Import and export are published together: both follow the market.
+        if isinstance(prices.import_, SensorReference) and prices.import_.attribute:
+            known = np.flatnonzero(~np.isnan(self._published(prices.import_, day)))
+            ahead = day[known[-1] + 1 :] if len(known) else day
+            forecast_from = ahead[0] if ahead else None
+
+        self.state_manager.update_prices(day, import_price, export_price, forecast_from)
+
+        return forecast_from
 
     # What a day's line adds up, per row (kWh, the cost EUR): the heat each
     # run's mode moves as <mode>_heat (see publish_day's COP).
@@ -1333,10 +1433,11 @@ class Optimization:
         times: list[datetime],
         now: datetime,
     ) -> None:
-        """Publishes today's and tomorrow's cost and energy (see publish_day),
-        then logs per local day the grid's import and export, the solar, the
-        heat pump's electricity per mode, the rest of the house and their cost:
-        today measured up to now and planned on from it, tomorrow planned."""
+        """Publishes today's and tomorrow's cost and energy (see publish_day) and
+        the month's saving (see publish_month), then logs per local day the
+        grid's import and export, the solar, the heat pump's electricity per
+        mode, the rest of the house and their cost: today measured up to now and
+        planned on from it, tomorrow planned."""
 
         measured = self.measured_energy(config, state, now)
         planned = self.planned_energy(result, data, times, optimizer)
@@ -1353,6 +1454,8 @@ class Optimization:
                     for frame in (measured, planned)
                 ),
             )
+
+        self.publish_month(config, state, now)
 
         step = timedelta(hours=optimizer.config.step_hours)
         logger.info(
@@ -1482,6 +1585,110 @@ class Optimization:
                 "measured": cop(self.RUNS, measured),
                 "planned": cop(self.RUNS, planned),
                 **{f"{m}_cop": cop([m]) for m in self.RUNS},
+            },
+        )
+
+    @staticmethod
+    def month_day(
+        measured: pd.DataFrame, import_price: Sequence[float]
+    ) -> dict[str, float]:
+        """What a finished day's runs add to the month (see HeatPumpMonth),
+        from its quarter hours (see measured_energy) and their import prices.
+        Standby left out, as in the day's COP: no run's, so no timing's."""
+
+        runs = list(Optimization.RUNS)
+        electricity = measured[runs].sum(axis=1)
+        drawn = measured["import"] - measured["export"] + measured["solar"]
+        # Each consumer draws the step's mix of sun and grid (see costed).
+        sun = (1.0 - measured["import"] / drawn.where(drawn > 0.0)).fillna(0.0)
+
+        return {
+            "electricity_kwh": float(electricity.sum()),
+            "solar_kwh": float((electricity * sun).sum()),
+            "thermal_kwh": float(measured[[f"{m}_heat" for m in runs]].sum().sum()),
+            "cost_eur": float(measured[[f"{m}_cost" for m in runs]].sum().sum()),
+            "day_mean_eur": float(electricity.sum() * np.mean(import_price)),
+        }
+
+    def publish_month(self, config: Config, state: State, now: datetime) -> None:
+        """What the runs saved (EUR) by when they ran, over drawing the same
+        electricity evenly over each day from the grid: their cost against the
+        days' mean import price. Over the finished days of the month yesterday
+        lies in, so the 1st still shows the whole month before. Own sun costs
+        what it would have earned exported (see costed). With it what a kWh of
+        heat they moved cost - into the house and the tank, or out of the
+        house cooling: a run at a dearer hour may pay in its COP.
+
+        A day is added once, at most one a plan: a state lost mid-month
+        catches up over the next plans, not in one long job. A day whose
+        prices the sensor has not published is left out, as _price would
+        stand in a forecast for them."""
+
+        yesterday = to_local_time(now).date() - timedelta(days=1)
+        first = yesterday.replace(day=1)
+        month = state.month
+
+        if month is None or month.through < first:
+            month = HeatPumpMonth(through=first - timedelta(days=1))
+
+        if month.through < yesterday:
+            day = month.through + timedelta(days=1)
+            start, end = (
+                local_day_start(now, days=-days).astimezone(timezone.utc)
+                for days in ((yesterday - day).days + 1, (yesterday - day).days)
+            )
+            month = month.model_copy(update={"through": day})
+            step = timedelta(minutes=15)
+            times = [start + i * step for i in range((end - start) // step)]
+            prices = config.prices
+
+            if not any(
+                isinstance(price, SensorReference)
+                and np.isnan(self._published(price, times)).any()
+                for price in (prices.import_, prices.export)
+            ):
+                # Up to the day's last instant: midnight is the next day's.
+                measured = self.measured_energy(
+                    config, state, end - timedelta(microseconds=1)
+                )
+
+                if not measured.empty:
+                    added = self.month_day(
+                        measured, self._price("import", prices.import_, state, times)
+                    )
+                    month = month.model_copy(
+                        update={
+                            "days": month.days + 1,
+                            **{k: getattr(month, k) + v for k, v in added.items()},
+                        }
+                    )
+
+            self.state_manager.update_month(month)
+
+        def per(total: float, amount: float) -> float | None:
+            return round(total / amount, 4) if amount > 0.0 else None
+
+        def percentage(part: float, whole: float) -> int | None:
+            return round(100.0 * part / whole) if whole > 0.0 else None
+
+        saved_eur = month.day_mean_eur - month.cost_eur
+        self.home_assistant.set_state(
+            self.MONTH_ENTITY,
+            f"{saved_eur:.2f}" if month.days else "unknown",
+            {
+                "friendly_name": "Home Optimizer saved month",
+                "device_class": "monetary",
+                "unit_of_measurement": "EUR",
+                "month": f"{first:%Y-%m}",
+                "days": month.days,
+                "thermal_kwh": round(month.thermal_kwh, 2),
+                "electricity_kwh": round(month.electricity_kwh, 2),
+                "cost_eur": round(month.cost_eur, 2),
+                "saved_percentage": percentage(saved_eur, month.day_mean_eur),
+                "solar_percentage": percentage(month.solar_kwh, month.electricity_kwh),
+                "thermal_price": per(month.cost_eur, month.thermal_kwh),
+                "electricity_price": per(month.cost_eur, month.electricity_kwh),
+                "day_mean_price": per(month.day_mean_eur, month.electricity_kwh),
             },
         )
 

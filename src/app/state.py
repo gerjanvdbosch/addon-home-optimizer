@@ -13,6 +13,7 @@ from domain.mpc import MPCConfig
 from domain.physics import tank_stratification_k
 from domain.state import (
     BaseloadHabit,
+    HeatPumpMonth,
     Plan,
     SeriesPoint,
     State,
@@ -428,6 +429,24 @@ class StateManager:
 
         self.state_repository.save(state)
 
+    def update_prices(
+        self,
+        times: list[datetime],
+        import_price: Sequence[float],
+        export_price: Sequence[float],
+        forecast_from: datetime | None = None,
+    ) -> None:
+        state = self.load()
+        state.prices.import_, state.prices.export = (
+            [
+                SeriesPoint(time=t, value=float(value))
+                for t, value in zip(times, values, strict=True)
+            ]
+            for values in (import_price, export_price)
+        )
+        state.prices.forecast_from = forecast_from
+        self.state_repository.save(state)
+
     def update_supply_setpoint(self, point: SeriesPoint | None) -> None:
         state = self.load()
         state.schedule.building.supply_setpoint = point
@@ -441,6 +460,11 @@ class StateManager:
     def update_plan(self, plan: Plan) -> None:
         state = self.load()
         state.plan = plan
+        self.state_repository.save(state)
+
+    def update_month(self, month: HeatPumpMonth) -> None:
+        state = self.load()
+        state.month = month
         self.state_repository.save(state)
 
     def update_zone_stopped(self, stopped: datetime | None) -> None:
@@ -542,6 +566,8 @@ class StateManager:
         if existing is not None:
             state.predictions = existing.predictions
             state.schedule = existing.schedule
+            state.prices = existing.prices
+            state.month = existing.month
             # The plan a failed solve falls back on (see
             # Optimization.previous_plan): dropped here, every state update
             # between two solves left none.

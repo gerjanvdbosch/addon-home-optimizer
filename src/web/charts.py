@@ -177,7 +177,7 @@ LEGEND_MARGIN_PX = 126
 
 def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
     # Each panel's height in pixels, and the gap between them.
-    panels_px = [160, 120, 120]
+    panels_px = [160, 120, 120, 120]
     gap_px = 34
     plot_px = sum(panels_px) + gap_px * (len(panels_px) - 1)
     fig = make_subplots(
@@ -185,7 +185,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
         cols=1,
         shared_xaxes=True,
         vertical_spacing=gap_px / plot_px,
-        subplot_titles=("Power", "Zone", "Boiler"),
+        subplot_titles=("Power", "Prices", "Zone", "Boiler"),
         row_heights=panels_px,
     )
 
@@ -284,6 +284,33 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
         line=dict(width=2, color="#AB63FA", shape="hv"),
     )
 
+    # Stepped: a price holds over its quarter hour. Faded where it is not
+    # published yet but forecast, from the last one published on so the lines
+    # join: dashes are lost in steps this short.
+    forecast_from = state.prices.forecast_from or window_end
+    for name, points, color, width, visible in (
+        ("Import price", state.prices.import_, "239, 85, 59", 1.5, None),
+        ("Export price", state.prices.export, "0, 204, 150", 1, "legendonly"),
+    ):
+        published = [p for p in points if p.time < forecast_from]
+
+        for label, part, opacity in (
+            (name, published, 1),
+            (f"{name} (forecast)", published[-1:] + points[len(published) :], 0.4),
+        ):
+            series(
+                label,
+                part,
+                row=2,
+                col=1,
+                line=dict(width=width, color=f"rgba({color}, {opacity})", shape="hv"),
+                legendgroup=name,
+                showlegend=part is published,
+                visible=visible,
+                unit="€/kWh",
+                decimal=3,
+            )
+
     # The comfort band the plan keeps the thermostat's room in, a shade off
     # the background: hard at its edges, the wanted temperature dotted in the
     # room's colour within it.
@@ -294,7 +321,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
         state.schedule.building.maximum_temperature,
         fillcolor="rgba(255, 255, 255, 0.03)",
         legendgroup="zone",
-        row=2,
+        row=3,
         edge_line=dict(width=0.5, color="rgba(255, 255, 255, 0.2)"),
     )
 
@@ -305,7 +332,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
     series(
         "Thermal mass",
         state.predictions.thermal_mass,
-        row=2,
+        row=3,
         col=1,
         line=dict(width=1, color="#E58606", shape="spline"),
         unit="°C",
@@ -315,7 +342,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
     series(
         "Zone target",
         state.schedule.building.target_temperature,
-        row=2,
+        row=3,
         col=1,
         line=dict(width=1, color="rgba(254, 203, 82, 0.5)", dash="dash"),
         legendgroup="zone",
@@ -331,7 +358,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
             state.measurements.building.zone_temperature,
             state.schedule.building.temperatures,
         ),
-        row=2,
+        row=3,
         col=1,
         line=dict(width=2, color="#FECB52", shape="spline"),
         unit="°C",
@@ -343,7 +370,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
     series(
         "Dew point",
         joined(state.measurements.building.dew_point, state.predictions.dew_point),
-        row=2,
+        row=3,
         col=1,
         line=dict(width=1, color="#636EFA", shape="spline"),
         visible="legendonly",
@@ -364,7 +391,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
             ),
             timedelta(hours=MPCConfig().step_hours),
         ),
-        row=2,
+        row=3,
         col=1,
         line=dict(width=1, color="#AB63FA", shape="linear"),
         visible="legendonly",
@@ -376,7 +403,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
     series(
         "Outside",
         state.forecast.open_meteo.temperature,
-        row=2,
+        row=3,
         col=1,
         line=dict(width=1, color="#8C9BAB"),
         visible="legendonly",
@@ -402,7 +429,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
         series(
             name,
             joined(read_at(points, state.updated), plan),
-            row=3,
+            row=4,
             col=1,
             line=dict(width=1, color="rgba(99, 110, 250, 0.6)"),
             legendgroup="boiler_temperature",
@@ -414,7 +441,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
     series(
         "Boiler target",
         state.schedule.heat_pump.boiler.target_temperature,
-        row=3,
+        row=4,
         col=1,
         line=dict(width=1, color="rgba(25, 211, 243, 0.5)", shape="hv", dash="dash"),
         unit="°C",
@@ -427,7 +454,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
             read_at(boiler.temperature, state.updated),
             state.schedule.heat_pump.boiler.temperatures,
         ),
-        row=3,
+        row=4,
         col=1,
         line=dict(width=2, color="#19D3F3", shape="spline"),
         legendgroup="boiler_temperature",
@@ -492,7 +519,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
 
     measured_states = spans(state.measurements.heat_pump.state_changes, state.updated)
 
-    rows = {states.dhw: 3, states.heating: 2, states.cooling: 2}
+    rows = {states.dhw: 4, states.heating: 3, states.cooling: 3}
 
     for value, (name, color) in {states.dhw: dhw, **zone}.items():
         shade(
@@ -502,18 +529,18 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
             row=rows[value],
         )
 
-    shade(planned(state.schedule.heat_pump.boiler.on), *dhw, row=3)
+    shade(planned(state.schedule.heat_pump.boiler.on), *dhw, row=4)
     shade(
         planned(state.schedule.building.on),
         *zone[states.cooling if cooling else states.heating],
-        row=2,
+        row=3,
     )
 
     for start, end, on in spans(state.measurements.heat_pump.defrost, state.updated):
         serving = [v for s, e, v in measured_states if s <= start < e]
 
         # Both panels where the state does not say which run it was in.
-        for row in [rows[serving[0]]] if serving and serving[0] in rows else [2, 3]:
+        for row in [rows[serving[0]]] if serving and serving[0] in rows else [3, 4]:
             if on:
                 shade([(start, end)], "Defrost", "#FFFFFF", row=row, opacity=0.25)
 
@@ -565,6 +592,12 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
             zeroline=False,
             tickfont=dict(size=12),
         ),
+        xaxis4=dict(
+            showgrid=True,
+            gridcolor="rgba(255,255,255,0.08)",
+            zeroline=False,
+            tickfont=dict(size=12),
+        ),
         yaxis=dict(
             title="Power (W)",
             showgrid=True,
@@ -572,12 +605,18 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
             zeroline=False,
         ),
         yaxis2=dict(
-            title="Temp (°C)",
+            title="Price (€/kWh)",
             showgrid=True,
             gridcolor="rgba(255,255,255,0.08)",
             zeroline=False,
         ),
         yaxis3=dict(
+            title="Temp (°C)",
+            showgrid=True,
+            gridcolor="rgba(255,255,255,0.08)",
+            zeroline=False,
+        ),
+        yaxis4=dict(
             title="Temp (°C)",
             showgrid=True,
             gridcolor="rgba(255,255,255,0.08)",

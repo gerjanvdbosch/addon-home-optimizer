@@ -249,6 +249,11 @@ class PriceModel:
     # this installation's.
     solar_eur_per_kwh_per_kw: float
     wind_eur_per_kwh: float
+    # The share of a day's mean price beyond all that which the next day still
+    # has (0-1): what fuel costs, the plants out of service and the season's
+    # demand hold a day's level up or down lasts longer than a day. 0 for a
+    # model fitted before it.
+    level_persistence: float = 0.0
 
 
 @dataclass

@@ -30,8 +30,8 @@ prices.
   tank just in time
 - **Self-learning** – learns your house, tank, heat pump and household from
   history and recalibrates every night
-- **Cost insight** – today's and tomorrow's cost and energy as sensors in Home
-  Assistant
+- **Cost insight** – today's and tomorrow's cost and energy, and what running
+  at the right hours saved this month, as sensors in Home Assistant
 - **Plug and play** – a ready-made blueprint controls the heat pump and
   thermostats, with a dry run to try it first
 - **Web dashboard** – charts of the plan against what really happened
@@ -406,6 +406,7 @@ Home Optimizer writes the following entities to Home Assistant:
 | `sensor.home_optimizer_heat_pump_energy_{today,tomorrow}` | Heat pump electricity of the day (kWh)                                                     |
 | `sensor.home_optimizer_baseload_energy_{today,tomorrow}`  | Electricity of the rest of the house of the day (kWh)                                      |
 | `sensor.home_optimizer_grid_energy_{today,tomorrow}`      | Net grid import of the day (kWh): import minus export, negative when exporting more        |
+| `sensor.home_optimizer_saved_month`                       | Saved this month by when the heat pump ran, against the days mean price (EUR)              |
 
 The day sensors' `today` is measured up to now and planned for the rest of the day,
 `tomorrow` is planned.

@@ -1,11 +1,13 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from app.optimization import Optimization
+from app.state import StateManager
 from domain.config import PricesConfig
 from domain.sensors import SensorReference
 from domain.state import SeriesPoint, State
@@ -16,6 +18,8 @@ from features.price import (
     predict_price,
     wind_capacity_factor,
 )
+from infrastructure.repositories import StateRepository
+from infrastructure.storage import JsonStorage
 
 START = datetime(2026, 8, 31, 22, 0, tzinfo=UTC)  # local midnight, a Monday
 DAYS = 42
@@ -115,6 +119,14 @@ def test_the_forecast_beats_the_medians_and_yesterday(identifier, history):
     assert metrics["mae"] < metrics["day_earlier_mae"]
 
 
+def test_the_history_starts_at_the_first_price(identifier, history):
+    """Weather known from before the first price is none to fit on."""
+
+    late = history.assign(price=history["price"].where(history.index >= 96))
+
+    assert identifier.prepare(late).index[0] == START + timedelta(days=1)
+
+
 def test_unknown_weather_leaves_the_typical_price(identifier):
     model = identifier.get_model()
     # Monday local noon: a weekday.
@@ -195,9 +207,38 @@ def test_steps_not_published_are_forecast(identifier, tmp_path):
     assert prices[:4] == (0.30,) * 4
     assert prices[4:] == tuple(
         predict_price(
-            identifier.get_model(), times[4:], np.full(4, 0.5), np.full(4, 20.0)
-        ).tolist()
+            identifier.get_model(),
+            times,
+            np.full(8, 0.5),
+            np.full(8, 20.0),
+            np.array([0.30] * 4 + [np.nan] * 4),
+        )[4:].tolist()
     )
+
+
+def test_the_level_of_a_dear_spell_lasts_into_the_next_day(history):
+    """Whole days dearer for days on end, half of it left each next day: the
+    forecast takes that half over from the day published last."""
+
+    rng = np.random.default_rng(2)
+    level = np.zeros(DAYS)
+
+    for d in range(1, DAYS):
+        level[d] = 0.5 * level[d - 1] + rng.normal(0.0, 0.03)
+
+    identifier = PriceIdentifier()
+    model = identifier.calibrate(
+        history.assign(price=history["price"] + np.repeat(level, 96))
+    )
+    times = [START + timedelta(days=DAYS, minutes=15 * i) for i in range(192)]
+    unknown = np.full(192, np.nan)
+    typical = predict_price(model, times, unknown, unknown)
+    published = np.where(np.arange(192) < 96, typical + 0.10, np.nan)
+
+    assert model.level_persistence == pytest.approx(0.5, abs=0.25)
+    assert predict_price(model, times, unknown, unknown, published)[
+        96:
+    ] == pytest.approx(typical[96:] + 0.10 * model.level_persistence)
 
 
 def test_without_a_forecast_the_published_mean_stands_in(tmp_path):
@@ -210,3 +251,84 @@ def test_a_sensor_without_its_price_list_leaves_flat_prices(tmp_path):
     times = [START + timedelta(minutes=15 * i) for i in range(4)]
 
     assert _sensor_price(tmp_path, times, 4, State(), attribute=None) == ()
+
+
+@pytest.mark.parametrize("quarters_gone_by", [0, 40])
+def test_todays_prices_gone_by_are_saved_before_the_plans(tmp_path, quarters_gone_by):
+    """From local midnight as published, then as the plan took them - also on
+    the day's first plan."""
+
+    midnight = datetime(2026, 12, 28, 23, 0, tzinfo=UTC)
+    day = [midnight + timedelta(minutes=15 * i) for i in range(96)]
+    published = [0.20 + 0.001 * i for i in range(96)]
+    manager = StateManager(
+        loader=None,  # type: ignore[arg-type]
+        state_repository=StateRepository(JsonStorage(tmp_path / "state.json")),
+        config_repository=None,  # type: ignore[arg-type]
+        models_path=tmp_path,
+        latitude=52.0,
+        longitude=5.0,
+    )
+    optimization = Optimization(
+        loader=_Published(day, published),  # type: ignore[arg-type]
+        state_manager=manager,
+        config_repository=None,  # type: ignore[arg-type]
+        models_path=tmp_path,
+        home_assistant=None,  # type: ignore[arg-type]
+    )
+    sensor = SensorReference(entity_id="sensor.prices", attribute="price")
+    config = SimpleNamespace(prices=SimpleNamespace(import_=sensor, export=0.05))
+    ahead = day[quarters_gone_by:]
+
+    optimization._save_prices(
+        config,  # type: ignore[arg-type]
+        State(),
+        ahead,
+        (0.30,) * len(ahead),
+        (0.05,) * len(ahead),
+    )
+
+    prices = manager.load().prices
+    assert [p.time for p in prices.import_] == day
+    assert [p.value for p in prices.import_] == pytest.approx(
+        published[:quarters_gone_by] + [0.30] * len(ahead)
+    )
+    assert [p.value for p in prices.export] == [0.05] * 96
+    assert prices.forecast_from is None
+
+
+def test_the_prices_are_forecast_from_the_last_one_published(tmp_path):
+    midnight = datetime(2026, 12, 28, 23, 0, tzinfo=UTC)
+    times = [midnight + timedelta(minutes=15 * i) for i in range(192)]
+    saved = {}
+    optimization = Optimization(
+        loader=_Published(times[:96], [0.30] * 96),  # type: ignore[arg-type]
+        state_manager=SimpleNamespace(  # type: ignore[arg-type]
+            update_prices=lambda *prices: saved.update(forecast_from=prices[3])
+        ),
+        config_repository=None,  # type: ignore[arg-type]
+        models_path=tmp_path,
+        home_assistant=None,  # type: ignore[arg-type]
+    )
+    sensor = SensorReference(entity_id="sensor.prices", attribute="price")
+
+    for price, expected in ((sensor, times[96]), (0.25, None)):
+        config = SimpleNamespace(prices=SimpleNamespace(import_=price, export=0.05))
+        optimization._save_prices(
+            config,  # type: ignore[arg-type]
+            State(),
+            times,
+            (0.30,) * 192,
+            (0.05,) * 192,
+        )
+
+        assert saved["forecast_from"] == expected
+
+
+def test_the_plans_export_price_is_at_most_the_import():
+    """A bonus on solar lifts it over the import; the rest is kept, also
+    where neither has published anything."""
+
+    assert Optimization._at_most_import((0.26, 0.05), (0.24, 0.24)) == (0.24, 0.05)
+    assert Optimization._at_most_import((0.26, 0.05), ()) == (0.23, 0.05)
+    assert Optimization._at_most_import((), (0.24, 0.24)) == ()

@@ -8,7 +8,7 @@ import pytest
 
 from app.state import StateManager
 from domain.models import BoilerThermalModel
-from domain.state import SeriesPoint, State
+from domain.state import HeatPumpMonth, SeriesPoint, State
 from features.solar import nowcast_solar
 from infrastructure.repositories import StateRepository
 from infrastructure.storage import JsonStorage
@@ -422,13 +422,17 @@ def test_a_run_the_booster_finishes_is_drawn_as_ended():
 
 
 def test_a_state_update_keeps_the_plan():
-    """The plan a failed solve falls back on outlives the updates between
-    two solves."""
+    """The plan a failed solve falls back on, the prices it took and the month
+    added up outlive the updates between two solves."""
 
     plan = object()
     existing = State()
     existing.plan = plan  # type: ignore[assignment]
+    existing.prices.import_ = [SeriesPoint(time=NOW, value=0.3)]
+    existing.month = HeatPumpMonth(through=NOW.date(), days=3)
 
     state = _state_manager()._map(pd.DataFrame({"time": []}), existing)
 
     assert state.plan is plan
+    assert state.month == existing.month
+    assert state.prices == existing.prices

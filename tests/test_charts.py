@@ -113,7 +113,7 @@ def test_a_defrost_stays_on_the_run_it_interrupts():
         shapes = json.loads(re.search(r'"shapes":(\[.*?\]),"', html).group(1))
         return [s["yref"] for s in shapes if s.get("name") == "Defrost"]
 
-    assert defrost_axes(dashboard_chart(state)) == ["y3 domain"]
+    assert defrost_axes(dashboard_chart(state)) == ["y4 domain"]
 
 
 def test_the_dashboard_draws_a_cooling_plan():
@@ -170,6 +170,25 @@ def test_the_dashboard_renders_the_boiler():
     state.measurements.heat_pump.boiler.temperature = _points([41.0, 46.0])
 
     assert "Boiler bottom" in dashboard_chart(state)
+
+
+def test_the_dashboard_draws_the_prices():
+    """Faded from where they are forecast, joined to the last published."""
+
+    now = datetime.now(UTC)
+    times = [now, now + timedelta(minutes=15)]
+    state = State()
+    state.prices.import_ = [SeriesPoint(time=t, value=0.31) for t in times]
+    state.prices.export = [SeriesPoint(time=t, value=-0.02) for t in times]
+    state.prices.forecast_from = times[1]
+
+    html = dashboard_chart(state)
+
+    for name in ("Import price", "Export price"):
+        assert html.count(f'"name":"{name}"') == 1
+        assert html.count(f'"name":"{name} (forecast)"') == 1
+    # Now, the last published, on both lines; the forecast on its own only.
+    assert html.count("0.31") == 3
 
 
 def test_a_quarters_last_reading_is_drawn_when_it_was_read():
