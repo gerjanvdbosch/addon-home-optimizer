@@ -1,5 +1,7 @@
 import logging
+import time
 
+from app import worker as worker_module
 from app.worker import Worker
 from domain.jobs import Job, JobType, UpdateConfig
 
@@ -46,4 +48,29 @@ def test_jobs_queued_when_stopping_are_not_started(caplog):
     assert worker.process is None
     assert "Job started" not in caplog.text
     assert "Worker stopped" in caplog.text
+    assert worker.jobs == {}
+
+
+def _hang(job):
+    time.sleep(60)
+
+
+def test_a_hanging_job_is_ended_and_the_next_one_runs(monkeypatch, caplog):
+    """A job that never returns would hold every plan after it."""
+
+    monkeypatch.setattr(worker_module, "run_job", _hang)
+    monkeypatch.setattr(worker_module, "JOB_TIMEOUT_S", 0.1)
+
+    worker = Worker()
+
+    for _ in range(2):
+        worker.submit(Job(type=JobType.UPDATE, config=UpdateConfig()))
+
+    worker.queue.put(None)
+
+    with caplog.at_level(logging.INFO):
+        worker._run()
+
+    assert caplog.text.count("Job hangs") == 2
+    assert not worker.process.is_alive()
     assert worker.jobs == {}

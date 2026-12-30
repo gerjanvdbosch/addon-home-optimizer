@@ -10,6 +10,7 @@ from joblib import dump, load
 
 from domain.config import Config
 from domain.dataset import DatasetDefinition
+from infrastructure.storage import replacing
 
 logger = logging.getLogger(__name__)
 
@@ -54,11 +55,8 @@ class SystemIdentifier(Generic[SystemModel]):
         if self.model is None:
             raise RuntimeError(f"Model {self.name} not calibrated")
 
-        path.mkdir(parents=True, exist_ok=True)
-
-        target_file = path / f"{self.name}.joblib"
-
-        dump(self.model, target_file)
+        with replacing(path / f"{self.name}.joblib") as file:
+            dump(self.model, file)
 
     def load(self, path: Path) -> None:
         target_file = path / f"{self.name}.joblib"
@@ -70,6 +68,8 @@ class SystemIdentifier(Generic[SystemModel]):
         # A model saved by an older version names a class since renamed or
         # moved, or lacks a field since added without a default: as good as
         # none until recalibrated, rather than failing every job that loads it.
+        # So is a broken file, which fails in as many ways as it can be broken:
+        # raised here, the calibration that replaces it would fail on it too.
         try:
             model = load(target_file)
 
@@ -78,9 +78,9 @@ class SystemIdentifier(Generic[SystemModel]):
                     getattr(model, field.name)
 
             self.model = model
-        except (AttributeError, ModuleNotFoundError) as error:
+        except Exception as error:
             logger.warning(
-                "Model %s is from an older version (%s) - recalibrate it",
+                "Model %s is from an older version or broken (%r) - recalibrate it",
                 self.name,
                 error,
             )

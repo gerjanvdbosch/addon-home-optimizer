@@ -16,6 +16,12 @@ from domain.sensors import (
 
 
 class InfluxDatabase:
+    # The longest silence taken for an answer still coming (s): the client has
+    # none of its own, and a database that never answers would hold the job for
+    # good. The heaviest load, a year for the building model, takes 47 s for
+    # all its queries together.
+    TIMEOUT_S = 60
+
     def __init__(self, settings: Settings):
         self.client = InfluxDBClient(
             host=settings.influx_host,
@@ -23,6 +29,7 @@ class InfluxDatabase:
             username=settings.influx_username,
             password=settings.influx_password,
             database=settings.influx_database,
+            timeout=self.TIMEOUT_S,
         )
 
     # The most query one request carries, as it stands in the URL (characters,

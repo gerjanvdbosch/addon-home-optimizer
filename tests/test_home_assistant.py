@@ -3,6 +3,8 @@ import json
 import logging
 import urllib.error
 
+import pytest
+
 from infrastructure import home_assistant
 from infrastructure.home_assistant import HomeAssistant
 
@@ -68,9 +70,17 @@ def test_set_state_without_a_token_only_logs(monkeypatch, caplog):
     assert "not writing binary_sensor.home_optimizer_dhw_status = off" in caplog.text
 
 
-def test_a_failed_write_is_logged_not_raised(monkeypatch, caplog):
+@pytest.mark.parametrize(
+    "error",
+    [
+        urllib.error.URLError("connection refused"),
+        # While waiting for the answer: not wrapped in a URLError.
+        TimeoutError("timed out"),
+    ],
+)
+def test_a_failed_write_is_logged_not_raised(monkeypatch, caplog, error):
     def unreachable(request, timeout):
-        raise urllib.error.URLError("connection refused")
+        raise error
 
     monkeypatch.setattr(home_assistant.urllib.request, "urlopen", unreachable)
 

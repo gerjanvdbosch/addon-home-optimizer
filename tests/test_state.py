@@ -429,10 +429,10 @@ def test_a_state_update_keeps_the_plan():
     existing = State()
     existing.plan = plan  # type: ignore[assignment]
     existing.prices.import_ = [SeriesPoint(time=NOW, value=0.3)]
-    existing.month = HeatPumpMonth(through=NOW.date(), days=3)
+    existing.saved_month = HeatPumpMonth(through=NOW.date(), days=3)
 
     state = _state_manager()._map(pd.DataFrame({"time": []}), existing)
 
     assert state.plan is plan
-    assert state.month == existing.month
+    assert state.saved_month == existing.saved_month
     assert state.prices == existing.prices

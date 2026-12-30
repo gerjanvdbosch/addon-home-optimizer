@@ -1590,34 +1590,47 @@ class Optimization:
 
     @staticmethod
     def month_day(
-        measured: pd.DataFrame, import_price: Sequence[float]
+        measured: pd.DataFrame,
+        import_price: Sequence[float],
+        export_price: Sequence[float],
     ) -> dict[str, float]:
         """What a finished day's runs add to the month (see HeatPumpMonth),
-        from its quarter hours (see measured_energy) and their import prices.
-        Standby left out, as in the day's COP: no run's, so no timing's."""
+        from its quarter hours (see measured_energy) and their prices.
+        Standby left out, as in the day's COP: no run's, so no timing's.
+
+        The saving is the whole house's bill, not the runs' share of it: sun
+        the runs took from the house, which then imported, saves nothing. Both
+        bills net within the quarter hour, so they differ by the timing only."""
 
         runs = list(Optimization.RUNS)
         electricity = measured[runs].sum(axis=1)
         drawn = measured["import"] - measured["export"] + measured["solar"]
         # Each consumer draws the step's mix of sun and grid (see costed).
         sun = (1.0 - measured["import"] / drawn.where(drawn > 0.0)).fillna(0.0)
+        grid = measured["import"] - measured["export"]
+
+        def bill(grid: pd.Series) -> float:
+            return float(
+                (grid * np.where(grid > 0.0, import_price, export_price)).sum()
+            )
 
         return {
             "electricity_kwh": float(electricity.sum()),
             "solar_kwh": float((electricity * sun).sum()),
             "thermal_kwh": float(measured[[f"{m}_heat" for m in runs]].sum().sum()),
             "cost_eur": float(measured[[f"{m}_cost" for m in runs]].sum().sum()),
-            "day_mean_eur": float(electricity.sum() * np.mean(import_price)),
+            "saved_eur": bill(grid - electricity + electricity.mean()) - bill(grid),
         }
 
     def publish_month(self, config: Config, state: State, now: datetime) -> None:
         """What the runs saved (EUR) by when they ran, over drawing the same
-        electricity evenly over each day from the grid: their cost against the
-        days' mean import price. Over the finished days of the month yesterday
-        lies in, so the 1st still shows the whole month before. Own sun costs
-        what it would have earned exported (see costed). With it what a kWh of
-        heat they moved cost - into the house and the tank, or out of the
-        house cooling: a run at a dearer hour may pay in its COP.
+        electricity evenly over each day: the house's bill against its bill
+        then (see month_day). Over the finished days of the month yesterday
+        lies in, so the 1st still shows the whole month before. In what the
+        runs cost, own sun costs what it would have earned exported (see
+        costed). With it what a kWh of heat they moved cost - into the house
+        and the tank, or out of the house cooling: a run at a dearer hour may
+        pay in its COP.
 
         A day is added once, at most one a plan: a state lost mid-month
         catches up over the next plans, not in one long job. A day whose
@@ -1626,7 +1639,7 @@ class Optimization:
 
         yesterday = to_local_time(now).date() - timedelta(days=1)
         first = yesterday.replace(day=1)
-        month = state.month
+        month = state.saved_month
 
         if month is None or month.through < first:
             month = HeatPumpMonth(through=first - timedelta(days=1))
@@ -1653,8 +1666,11 @@ class Optimization:
                 )
 
                 if not measured.empty:
+                    quarters = [t.to_pydatetime() for t in measured["time"]]
                     added = self.month_day(
-                        measured, self._price("import", prices.import_, state, times)
+                        measured,
+                        self._price("import", prices.import_, state, quarters),
+                        self._price("export", prices.export, state, quarters),
                     )
                     month = month.model_copy(
                         update={
@@ -1671,10 +1687,9 @@ class Optimization:
         def percentage(part: float, whole: float) -> int | None:
             return round(100.0 * part / whole) if whole > 0.0 else None
 
-        saved_eur = month.day_mean_eur - month.cost_eur
         self.home_assistant.set_state(
             self.MONTH_ENTITY,
-            f"{saved_eur:.2f}" if month.days else "unknown",
+            f"{month.saved_eur:.2f}" if month.days else "unknown",
             {
                 "friendly_name": "Home Optimizer saved month",
                 "device_class": "monetary",
@@ -1684,11 +1699,12 @@ class Optimization:
                 "thermal_kwh": round(month.thermal_kwh, 2),
                 "electricity_kwh": round(month.electricity_kwh, 2),
                 "cost_eur": round(month.cost_eur, 2),
-                "saved_percentage": percentage(saved_eur, month.day_mean_eur),
+                "saved_percentage": percentage(
+                    month.saved_eur, month.cost_eur + month.saved_eur
+                ),
                 "solar_percentage": percentage(month.solar_kwh, month.electricity_kwh),
                 "thermal_price": per(month.cost_eur, month.thermal_kwh),
                 "electricity_price": per(month.cost_eur, month.electricity_kwh),
-                "day_mean_price": per(month.day_mean_eur, month.electricity_kwh),
             },
         )
 

@@ -260,8 +260,9 @@ class HeatPumpMonth(BaseModel):
     # Moved either way: into the house and the tank, or out of it cooling.
     thermal_kwh: float = 0.0
     cost_eur: float = 0.0
-    # The same electricity at each day's mean import price.
-    day_mean_eur: float = 0.0
+    # What the house's bill would have been higher with the same electricity
+    # drawn evenly over each day.
+    saved_eur: float = 0.0
 
 
 class State(BaseModel):
@@ -271,7 +272,7 @@ class State(BaseModel):
     predictions: Predictions = Field(default_factory=Predictions)
     schedule: Schedule = Field(default_factory=Schedule)
     prices: Prices = Field(default_factory=Prices)
-    month: HeatPumpMonth | None = None
+    saved_month: HeatPumpMonth | None = None
     plan: Plan | None = None
 
     @field_validator("plan", mode="wrap")

@@ -1,7 +1,5 @@
 import logging
 
-from pydantic import ValidationError
-
 from domain.config import Config
 from domain.state import State
 from infrastructure.storage import JsonStorage
@@ -31,14 +29,11 @@ class StateRepository:
         self.storage.save(state)
 
     def load(self) -> State:
-        data = self.storage.load()
-
-        if not data:
-            return State()
-
+        # Not JSON either (a ValueError, as pydantic's ValidationError is): the
+        # next update fills a new state, where failing would fail every job.
         try:
-            return State.model_validate(data)
-        except ValidationError as e:
+            return State.model_validate(self.storage.load())
+        except ValueError as e:
             logging.warning("Invalid state: %s", e)
 
             return State()

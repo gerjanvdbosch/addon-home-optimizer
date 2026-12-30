@@ -9,6 +9,13 @@ from threading import Lock, Thread
 
 from domain.jobs import Job, JobType, WorkerState
 
+# The longest a job may run (s) before it is taken to hang and ended, so the
+# jobs behind it go on. On the Pi a plan takes up to 5 minutes and the nightly
+# calibration about 14; both get about three times that or more.
+JOB_TIMEOUT_S = 15 * 60
+MODEL_JOB_TIMEOUT_S = 60 * 60
+MODEL_JOBS = (JobType.CALIBRATE, JobType.VALIDATE)
+
 
 class Worker:
     """Runs queued jobs one at a time, each in its own process.
@@ -69,16 +76,21 @@ class Worker:
         self.queue.put(None)
 
         if process and process.is_alive():
-            process.terminate()
-            # The job handles the SIGTERM between Python steps, so a HiGHS
-            # solve finishes first; kill it within the supervisor's 10 s stop
-            # timeout instead.
-            process.join(timeout=5)
-
-            if process.is_alive():
-                process.kill()
+            self._end(process)
 
         self.thread.join(timeout=10)
+
+    @staticmethod
+    def _end(process: SpawnProcess):
+        process.terminate()
+        # The job handles the SIGTERM between Python steps, so a HiGHS solve
+        # finishes first; kill it within the supervisor's 10 s stop timeout
+        # instead.
+        process.join(timeout=5)
+
+        if process.is_alive():
+            process.kill()
+            process.join()
 
     def _run(self):
         logging.info("Worker started")
@@ -109,7 +121,19 @@ class Worker:
                     )
                     self.process.start()
 
-                self.process.join()
+                timeout = (
+                    MODEL_JOB_TIMEOUT_S if job.type in MODEL_JOBS else JOB_TIMEOUT_S
+                )
+                self.process.join(timeout=timeout)
+
+                if self.process.is_alive():
+                    logging.error(
+                        "Job hangs, ended after %d s: id=%s type=%s",
+                        timeout,
+                        job.id[:6],
+                        job.type.value,
+                    )
+                    self._end(self.process)
 
                 if self.process.exitcode == 0:
                     logging.info(

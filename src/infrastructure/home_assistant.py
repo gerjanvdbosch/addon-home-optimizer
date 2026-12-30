@@ -1,6 +1,5 @@
 import json
 import logging
-import urllib.error
 import urllib.request
 from typing import Any
 
@@ -34,14 +33,16 @@ class HomeAssistant:
             return
 
         # A failed write must not fail the run that produced it: the plan is
-        # already saved, and the next run writes again minutes later.
+        # already saved, and the next run writes again minutes later. OSError,
+        # as a timeout or a dropped connection while waiting for the answer
+        # comes as it is, not as a URLError.
         try:
             self._request(
                 "POST",
                 f"/states/{entity_id}",
                 {"state": state, "attributes": attributes},
             )
-        except urllib.error.URLError as error:
+        except OSError as error:
             logger.warning(
                 "Home Assistant: writing %s = %s failed: %s", entity_id, state, error
             )

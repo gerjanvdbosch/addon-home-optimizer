@@ -111,10 +111,6 @@ blueprint:
 
 # For the template triggers, which see no variables.
 trigger_variables:
-  # Warns when the plan in force is older than this, or the optimizer's
-  # status (sensor.home_optimizer_status) has not been OK for this long: the
-  # plans keep failing and the last one is followed or held (min).
-  stale_minutes: 60
   heat_pump: !input heat_pump_state
 
 variables:
@@ -174,16 +170,22 @@ triggers:
     not_from: "off"
     to: "on"
     id: dhw_switch_back
-  # The heat pump out of DHW for 10 minutes, so a started run is never cut off:
-  # a defrost keeps the state on DHW, the 10 minutes ride out a flicker, and a
-  # sensor gone unavailable is no end. The DHW label is the add-on's
-  # heat_pump.states dhw, so a template: a state trigger's from is fixed.
+  # The run over: the heat pump in one of its other modes and the plan no
+  # longer asking for hot water, both for 10 minutes, so a run is never cut
+  # off. A defrost keeps the state on DHW, a state not known here - its own
+  # legionella run, the sensor unavailable - is no end, and a pump slow to
+  # start has the time the plan gives it. A plan not published for half an
+  # hour (the add-on down) asks for nothing. The labels are the add-on's
+  # heat_pump.states, so a template: a state trigger's from is fixed.
   - trigger: template
     value_template: >-
-      {% set dhw = (state_attr('sensor.home_optimizer_status', 'heat_pump_states')
-                    or {}).get('dhw') %}
-      {{ dhw is not none
-         and states(heat_pump) not in [dhw, 'unknown', 'unavailable'] }}
+      {% set modes = state_attr('sensor.home_optimizer_status', 'heat_pump_states')
+                     or {} %}
+      {% set plan = states.binary_sensor.home_optimizer_dhw_status %}
+      {{ modes.dhw is defined and plan is not none
+         and states(heat_pump) in modes.values() | reject('eq', modes.dhw)
+         and not (plan.state == 'on'
+                  and now() - plan.last_reported < timedelta(minutes=30)) }}
     for: { minutes: 10 }
     id: dhw_end
   # Dry run: the heat pump does its own hot water, so the plan's end is told.
@@ -213,6 +215,16 @@ triggers:
     entity_id: sensor.home_optimizer_zone_rest_setpoint
     not_to: [ unknown, unavailable ]
     id: rest
+  # A thermostat back from unavailable: what it missed is sent then, however
+  # long it was gone (see Plan).
+  - trigger: state
+    entity_id: !input living_climate
+    from: unavailable
+    id: thermostat_back
+  - trigger: state
+    entity_id: !input rest_climates
+    from: unavailable
+    id: thermostat_back
   - trigger: state
     entity_id: sensor.home_optimizer_zone_bias
     not_to: [ unknown, unavailable ]
@@ -247,24 +259,17 @@ triggers:
     to: "on"
     for: { minutes: 15 }
     id: zone_watchdog
+  # Watchdog: heat after a stop, once that is no longer sent again (see Plan).
+  - trigger: state
+    entity_id: binary_sensor.home_optimizer_zone_status
+    to: "off"
+    for: { minutes: 31 }
+    id: zone_stop_watchdog
   - trigger: state
     entity_id: binary_sensor.home_optimizer_dhw_status
     to: "on"
     for: { minutes: 15 }
     id: dhw_watchdog
-  # Watchdog: the plans keep failing. On the plan's age too, so a job that
-  # fails before it publishes any status is seen as well.
-  - trigger: state
-    entity_id: sensor.home_optimizer_status
-    not_to: OK
-    for: { minutes: "{{ stale_minutes }}" }
-    id: plan_watchdog
-  - trigger: template
-    value_template: >-
-      {% set made = state_attr('sensor.home_optimizer_status', 'plan_time') %}
-      {{ made is not none
-         and now() - as_datetime(made) > timedelta(minutes=stale_minutes | int) }}
-    id: plan_watchdog
 
 conditions:
   - condition: state
@@ -298,12 +303,14 @@ actions:
                   if is_state('binary_sensor.home_optimizer_zone_status', 'on')
                      or (heat_pump_states.heating is defined
                          and is_state(heat_pump, heat_pump_states.heating)) }}
-          # Sent only with notify devices chosen.
+          # Sent only with notify devices chosen. One that fails - the phone
+          # renamed or gone - never holds up what comes after it.
           - &notify
             repeat:
               for_each: "{{ notify_devices }}"
               sequence:
-                - action: >-
+                - continue_on_error: true
+                  action: >-
                     notify.mobile_app_{{ device_attr(repeat.item, 'name') | slugify }}
                   data:
                     message: "{{ ('[dry run] ' if dry_run else '') ~ message }}"
@@ -314,7 +321,8 @@ actions:
           # the run where its targets need it, the heat pump stopping on this
           # setpoint (see the add-on's publish_dhw). Only at the start - a run
           # under way is never cut short by a replan.
-          - if:
+          - &dhw_setpoint
+            if:
               - condition: template
                 value_template: >-
                   {{ dhw_setpoint != ''
@@ -335,7 +343,8 @@ actions:
                       entity_id: "{{ dhw_setpoint }}"
                     data:
                       temperature: "{{ states('sensor.home_optimizer_dhw_setpoint') | float }}"
-          - action: switch.turn_off
+          - &dhw_lift
+            action: switch.turn_off
             target:
               entity_id: !input dhw_switch
       - alias: DHW end
@@ -344,7 +353,9 @@ actions:
             value_template: >-
               {{ (dry_run and trigger.id == 'dhw_plan_end')
                  or (not dry_run and trigger.id == 'dhw_end'
-                     and is_state(dhw_switch, 'off')) }}
+                     and is_state(dhw_switch, 'off')
+                     and now() - states[dhw_switch].last_changed
+                         >= timedelta(minutes=10)) }}
         sequence:
           # Handed over to the floor, the zone's start told here too: one
           # message, not two minutes apart (see Zone start).
@@ -421,7 +432,10 @@ actions:
               {{ rest | count > 0
                  and has_value('sensor.home_optimizer_zone_rest_setpoint') }}
         sequence:
+          # One thermostat that fails holds up nothing after it: it is sent
+          # again (see Plan).
           - &rest
+            continue_on_error: true
             action: climate.set_temperature
             target:
               entity_id: !input rest_climates
@@ -452,7 +466,7 @@ actions:
             then:
               - *notify
           - *control
-          # The living room to the comfort band's edge with the rest: left at
+          # The living room to the comfort band's edge: left at
           # the run's setpoint the thermostat keeps the heat pump going. Not
           # without a published setpoint (the zone not planned).
           - if:
@@ -460,18 +474,12 @@ actions:
                 value_template: "{{ has_value('sensor.home_optimizer_zone_setpoint') }}"
             then:
               - &living
+                continue_on_error: true
                 action: climate.set_temperature
                 target:
                   entity_id: !input living_climate
                 data:
                   temperature: "{{ states('sensor.home_optimizer_zone_setpoint') | float }}"
-          - if:
-              - condition: template
-                value_template: >-
-                  {{ rest | count > 0
-                     and has_value('sensor.home_optimizer_zone_rest_setpoint') }}
-            then:
-              - *rest
       - alias: Zone setpoint
         conditions:
           - condition: trigger
@@ -525,7 +533,7 @@ actions:
       - alias: Plan
         conditions:
           - condition: trigger
-            id: plan
+            id: [ plan, thermostat_back ]
         sequence:
           # The bias number back to the add-on's where something else set it
           # - another automation, the unit restarting - since the add-on's
@@ -539,11 +547,96 @@ actions:
                      and (states(bias_number) | float | round(1))
                          != (zone_bias_value | float | round(1)) }}
             then:
-              - action: number.set_value
+              - continue_on_error: true
+                action: number.set_value
                 target:
                   entity_id: "{{ bias_number }}"
                 data:
                   value: "{{ zone_bias_value | float | round(1) }}"
+          # A hot water start missed, made again for as long as the plan wants
+          # it: the block still on from before the plan's start. On since, it
+          # is the run's end (see DHW end), and the tank is not heated twice.
+          # Not lifted where the setpoint fails: the run would not stop on it.
+          - continue_on_error: true
+            if:
+              - condition: template
+                value_template: >-
+                  {% set block = states[dhw_switch] %}
+                  {% set plan = states.binary_sensor.home_optimizer_dhw_status %}
+                  {{ not dry_run and block is not none and plan is not none
+                     and block.state == 'on' and plan.state == 'on'
+                     and block.last_changed < plan.last_changed }}
+            then:
+              - *dhw_setpoint
+              - *dhw_lift
+          # The block back on where the run's end missed it, by the same rule
+          # (see the dhw_end trigger): left off, the heat pump heats the tank
+          # when it likes and the next start is passed over. One lifted by hand
+          # has 10 minutes to start its run.
+          - if:
+              - condition: template
+                value_template: >-
+                  {% set block = states[dhw_switch] %}
+                  {% set plan = states.binary_sensor.home_optimizer_dhw_status %}
+                  {% set pump = states[heat_pump] %}
+                  {{ not dry_run and heat_pump_states.dhw is defined
+                     and block is not none and plan is not none and pump is not none
+                     and block.state == 'off'
+                     and pump.state in heat_pump_states.values()
+                                       | reject('eq', heat_pump_states.dhw)
+                     and not (plan.state == 'on'
+                              and now() - plan.last_reported < timedelta(minutes=30))
+                     and now() - [block.last_changed, plan.last_changed,
+                                  pump.last_changed] | max > timedelta(minutes=10) }}
+            then:
+              - continue_on_error: true
+                action: switch.turn_on
+                target:
+                  entity_id: !input dhw_switch
+          # What the thermostats missed - the call failed, the radio lost it -
+          # sent again, for the half hour after a start, a stop or their own
+          # new setpoint: one changed by hand later stays. Back from
+          # unavailable, what was sent from half an hour before it went. Within
+          # a run only further, as in Zone setpoint.
+          - variables:
+              resend_from: >-
+                {{ as_timestamp(trigger.from_state.last_changed
+                                if trigger.id == 'thermostat_back' else now()) - 1800 }}
+          - if:
+              - condition: template
+                value_template: >-
+                  {% set to = states('sensor.home_optimizer_zone_setpoint') | float(none) %}
+                  {% set at = state_attr(living, 'temperature') | float(none) %}
+                  {% set sent = [states.binary_sensor.home_optimizer_zone_status,
+                                 states.sensor.home_optimizer_zone_setpoint]
+                                | select | map(attribute='last_changed')
+                                | map('as_timestamp') | list %}
+                  {{ not dry_run and to is not none and at is not none
+                     and sent | max > resend_from
+                     and (to != at
+                          if is_state('binary_sensor.home_optimizer_zone_status', 'off')
+                          else to < at
+                          if state_attr('sensor.home_optimizer_status', 'mode') == 'cooling'
+                          else to > at) }}
+            then:
+              - *living
+          - if:
+              - condition: template
+                value_template: >-
+                  {% set to = states('sensor.home_optimizer_zone_rest_setpoint')
+                              | float(none) %}
+                  {% set sent = [states.binary_sensor.home_optimizer_zone_status,
+                                 states.sensor.home_optimizer_zone_rest_setpoint]
+                                | select | map(attribute='last_changed')
+                                | map('as_timestamp') | list %}
+                  {{ not dry_run and rest | count > 0 and to is not none
+                     and sent | max > resend_from
+                     and expand(rest) | map(attribute='attributes.temperature')
+                         | select('number') | reject('eq', to) | list | count > 0 }}
+            then:
+              - *rest
+          - condition: trigger
+            id: plan
           - action: rest_command.home_optimizer_api
             data:
               endpoint: update
@@ -555,19 +648,35 @@ actions:
               - condition: template
                 value_template: "{{ update is defined and update.status == 200 }}"
             then:
-              - action: rest_command.home_optimizer_api
+              - continue_on_error: true
+                action: rest_command.home_optimizer_api
                 data:
                   endpoint: optimize
                   payload: |
                     {{ {} | to_json }}
-            # Watchdog: the add-on unreachable, told at most once an hour.
-            else:
+          # Watchdog: no good plan for an hour, told every hour it lasts. Since
+          # the status left OK (the last plan followed, or none) or, OK, the
+          # plan's own time (jobs that fail before they publish, the add-on
+          # down); without a status, dropped by a restart of Home Assistant,
+          # since this automation started.
+          - variables:
+              failing_minutes: >-
+                {% set status = states.sensor.home_optimizer_status %}
+                {% set since = states[this.entity_id].last_changed if status is none
+                               else status.last_changed if status.state != 'OK'
+                               else as_datetime(status.attributes.plan_time) %}
+                {{ (now() - since).total_seconds() // 60 }}
+              message: >-
+                Optimizer warning: no good plan for {{ failing_minutes | int }} min
+                ({{ 'the add-on does not answer'
+                    if update is not defined or update.status != 200
+                    else state_attr('sensor.home_optimizer_status', 'reason')
+                         or 'see the add-on log' }})
+          - if:
               - condition: template
-                value_template: "{{ now().minute < 5 }}"
-              - variables:
-                  message: >-
-                    Optimizer warning: the add-on does not answer
-                    ({{ update.status if update is defined else 'no response' }})
+                value_template: >-
+                  {{ failing_minutes >= 60 and failing_minutes % 60 < 5 }}
+            then:
               - *notify
       - alias: Calibrate
         conditions:
@@ -600,28 +709,25 @@ actions:
                 pump is off (thermostat {{ state_attr(living, 'temperature') }} °C,
                 room {{ state_attr(living, 'current_temperature') }} °C)
           - *notify
-      - alias: Plan watchdog
+      - alias: Zone stop watchdog
         conditions:
           - condition: trigger
-            id: plan_watchdog
-          # Still so as the trigger fires: not OK, or the plan in force too
-          # old (a status left at OK by a job that no longer gets that far).
+            id: zone_stop_watchdog
+          - *control
           - condition: template
             value_template: >-
-              {% set made = state_attr('sensor.home_optimizer_status', 'plan_time') %}
-              {{ not is_state('sensor.home_optimizer_status', 'OK')
-                 or (made is not none
-                     and now() - as_datetime(made)
-                         > timedelta(minutes=stale_minutes | int)) }}
+              {% set to = states('sensor.home_optimizer_zone_setpoint') | float(none) %}
+              {{ to is not none
+                 and (state_attr(living, 'temperature') | float(none) != to
+                      or states(heat_pump) in [heat_pump_states.heating,
+                                               heat_pump_states.cooling]) }}
         sequence:
           - variables:
-              made: "{{ state_attr('sensor.home_optimizer_status', 'plan_time') }}"
               message: >-
-                Optimizer warning: {{ states('sensor.home_optimizer_status') }}
-                for over {{ stale_minutes | int }} min
-                ({{ state_attr('sensor.home_optimizer_status', 'reason') or 'no reason' }}),
-                plan in force from
-                {{ as_timestamp(made) | timestamp_custom('%H:%M') if made else 'none' }}
+                Optimizer warning: zone stopped half an hour ago but the heat
+                pump is {{ states(heat_pump) }}, living room thermostat
+                {{ state_attr(living, 'temperature') }} °C (planned
+                {{ states('sensor.home_optimizer_zone_setpoint') }} °C)
           - *notify
       - alias: DHW watchdog
         conditions:

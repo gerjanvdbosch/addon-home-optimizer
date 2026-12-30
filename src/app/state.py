@@ -464,7 +464,7 @@ class StateManager:
 
     def update_month(self, month: HeatPumpMonth) -> None:
         state = self.load()
-        state.month = month
+        state.saved_month = month
         self.state_repository.save(state)
 
     def update_zone_stopped(self, stopped: datetime | None) -> None:
@@ -567,7 +567,7 @@ class StateManager:
             state.predictions = existing.predictions
             state.schedule = existing.schedule
             state.prices = existing.prices
-            state.month = existing.month
+            state.saved_month = existing.saved_month
             # The plan a failed solve falls back on (see
             # Optimization.previous_plan): dropped here, every state update
             # between two solves left none.

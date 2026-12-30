@@ -253,3 +253,43 @@ def test_a_model_saved_before_a_field_was_added_loads_as_none(tmp_path, caplog):
 
     assert loaded.model is None
     assert "recalibrate" in caplog.text
+
+
+def test_a_save_cut_off_keeps_the_saved_model(tmp_path, monkeypatch):
+    boiler = BoilerThermalIdentifier()
+    boiler.model = BoilerThermalModel(
+        volume_l=200.0, ua_w_per_k=2.2, q_in_nominal_w=5.0e3
+    )
+    boiler.save(tmp_path)
+
+    def cut_off(model, file):
+        file.write(b"half a model")
+        raise OSError("cut off")
+
+    monkeypatch.setattr("features.identifier.dump", cut_off)
+
+    with pytest.raises(OSError):
+        boiler.save(tmp_path)
+
+    loaded = BoilerThermalIdentifier()
+    loaded.load(tmp_path)
+
+    assert loaded.model == boiler.model
+
+
+@pytest.mark.parametrize("kept", [0, 10, -1])
+def test_a_broken_model_file_loads_as_none(tmp_path, kept):
+    """Raised, it would fail the calibration that is to replace it too."""
+
+    boiler = BoilerThermalIdentifier()
+    boiler.model = BoilerThermalModel(
+        volume_l=200.0, ua_w_per_k=2.2, q_in_nominal_w=5.0e3
+    )
+    boiler.save(tmp_path)
+    file = tmp_path / "boiler.joblib"
+    file.write_bytes(file.read_bytes()[:kept])
+
+    loaded = BoilerThermalIdentifier()
+    loaded.load(tmp_path)
+
+    assert loaded.model is None

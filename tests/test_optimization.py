@@ -1652,8 +1652,10 @@ def test_the_day_costs_are_one_table_with_today_measured_and_planned(caplog):
 
 
 def test_the_months_saving_adds_each_finished_day_once():
-    """Two quarter hours a day of 1 kWh, 4 kWh of heat: one heating, bought at
-    0.1, one cooling, half on own sun worth 0.08, against a day mean of 0.2 EUR/kWh.
+    """Three quarter hours a day, import 0.1 and export 0.08 EUR/kWh: 1 kWh and
+    4 kWh of heat each heating, bought, and cooling, half on own sun, then 0.5 kWh
+    of sun exported. Drawn evenly, 2/3 kWh each, the runs would have used that sun:
+    1 kWh imported instead of 1.5, nothing exported - these saved less than nothing.
     A day without published prices is left out, not priced by a forecast, and
     the 1st still shows the month before."""
 
@@ -1664,7 +1666,7 @@ def test_the_months_saving_adds_each_finished_day_once():
     optimization = Optimization(
         loader=None,  # type: ignore[arg-type]
         state_manager=SimpleNamespace(  # type: ignore[arg-type]
-            update_month=lambda month: setattr(state, "month", month)
+            update_month=lambda month: setattr(state, "saved_month", month)
         ),
         config_repository=None,  # type: ignore[arg-type]
         models_path=Path("."),
@@ -1679,15 +1681,22 @@ def test_the_months_saving_adds_each_finished_day_once():
 
     def measured(config, state, now):
         measured_days.append(to_local_time(now).date())
-        frame = pd.DataFrame(0.0, index=range(2), columns=Optimization.DAY_COLUMNS)
-        frame["heating"], frame["heating_heat"] = [1.0, 0.0], [4.0, 0.0]
-        frame["cooling"], frame["cooling_heat"] = [0.0, 1.0], [0.0, 4.0]
-        frame["import"], frame["solar"] = [1.0, 0.5], [0.0, 0.5]
-        return Optimization.costed(frame, [0.1, 0.1], [0.08, 0.08])
+        frame = pd.DataFrame(0.0, index=range(3), columns=Optimization.DAY_COLUMNS)
+        frame["time"] = pd.date_range("2026-11-01", periods=3, freq="15min", tz="UTC")
+        frame["heating"], frame["heating_heat"] = [1.0, 0.0, 0.0], [4.0, 0.0, 0.0]
+        frame["cooling"], frame["cooling_heat"] = [0.0, 1.0, 0.0], [0.0, 4.0, 0.0]
+        frame["import"], frame["solar"] = [1.0, 0.5, 0.0], [0.0, 0.5, 0.5]
+        frame["export"] = [0.0, 0.0, 0.5]
+        return Optimization.costed(frame, [0.1] * 3, [0.08] * 3)
 
     optimization._published = published  # type: ignore[method-assign]
     optimization.measured_energy = measured  # type: ignore[method-assign]
-    optimization._price = lambda key, price, state, times: (0.2,) * len(times)  # type: ignore[method-assign]
+    optimization._price = lambda key, price, state, times: (
+        (  # type: ignore[method-assign]
+            0.1 if key == "import" else 0.08,
+        )
+        * len(times)
+    )
 
     def publish(day, month=11):
         now = datetime(2026, month, day, 12).astimezone()
@@ -1699,18 +1708,19 @@ def test_the_months_saving_adds_each_finished_day_once():
         value, attributes = publish(4)
 
     assert [day.day for day in measured_days] == [1, 3]
-    assert state.month is not None and state.month.through.day == 3
+    assert state.saved_month is not None and state.saved_month.through.day == 3
     cost = 0.1 + 0.5 * 0.1 + 0.5 * 0.08
-    assert value == f"{2 * (0.4 - cost):.2f}"
+    saved = 1.0 * 0.1 - (1.5 * 0.1 - 0.5 * 0.08)
+    assert state.saved_month.saved_eur == pytest.approx(2 * saved)
+    assert value == f"{2 * saved:.2f}"
     assert (attributes["month"], attributes["days"]) == ("2026-11", 2)
     assert attributes["solar_percentage"] == 25
     assert attributes["electricity_price"] == pytest.approx(cost / 2.0)
-    assert attributes["day_mean_price"] == pytest.approx(0.2)
-    assert attributes["saved_percentage"] == round(100 * (1 - cost / 0.4))
+    assert attributes["saved_percentage"] == round(100 * saved / (cost + saved))
     assert attributes["thermal_price"] == pytest.approx(cost / 8.0, abs=1e-4)
 
     # The 1st is still about the month before, the 2nd starts a new one.
-    state.month = state.month.model_copy(
+    state.saved_month = state.saved_month.model_copy(
         update={"through": datetime(2026, 11, 30).date()}
     )
     assert publish(1, month=12)[1]["month"] == "2026-11"
