@@ -160,11 +160,20 @@ variables:
     {{ state_attr('sensor.home_optimizer_status', 'heat_pump_states') or {} }}
 
 triggers:
+  # Not only from off: a restart of Home Assistant drops the add-on's sensors,
+  # and a start planned meanwhile then comes from no state at all.
   - trigger: state
     entity_id: binary_sensor.home_optimizer_dhw_status
-    from: "off"
+    not_from: "on"
     to: "on"
     id: dhw_start
+  # The block switch back from unavailable, after a restart later than the
+  # plan: a start it missed is made then. Off to on is the block after a run.
+  - trigger: state
+    entity_id: !input dhw_switch
+    not_from: "off"
+    to: "on"
+    id: dhw_switch_back
   # The heat pump out of DHW for 10 minutes, so a started run is never cut off:
   # a defrost keeps the state on DHW, the 10 minutes ride out a flicker, and a
   # sensor gone unavailable is no end. The DHW label is the add-on's
@@ -178,19 +187,22 @@ triggers:
     for: { minutes: 10 }
     id: dhw_end
   # Dry run: the heat pump does its own hot water, so the plan's end is told.
+  # The add-on publishes the zone's status just after the tank's: held until
+  # that is in, so a hand-over is told in one message (see Zone start).
   - trigger: state
     entity_id: binary_sensor.home_optimizer_dhw_status
     from: "on"
     to: "off"
+    for: { seconds: 30 }
     id: dhw_plan_end
   - trigger: state
     entity_id: binary_sensor.home_optimizer_zone_status
-    from: "off"
+    not_from: "on"
     to: "on"
     id: zone_start
   - trigger: state
     entity_id: binary_sensor.home_optimizer_zone_status
-    from: "on"
+    not_from: "off"
     to: "off"
     id: zone_stop
   - trigger: state
@@ -264,12 +276,14 @@ actions:
       - alias: DHW start
         conditions:
           - condition: trigger
-            id: dhw_start
+            id: [ dhw_start, dhw_switch_back ]
           - condition: state
             entity_id: binary_sensor.home_optimizer_dhw_status
             state: "on"
           - condition: template
-            value_template: "{{ dry_run or is_state(dhw_switch, 'on') }}"
+            value_template: >-
+              {{ (dry_run and trigger.id == 'dhw_start')
+                 or (not dry_run and is_state(dhw_switch, 'on')) }}
         sequence:
           # Handed over from the floor, the zone's stop told here too: one
           # message, not two at once (see Zone stop). The zone's status may
@@ -358,6 +372,13 @@ actions:
             state: "on"
           - condition: template
             value_template: "{{ has_value('sensor.home_optimizer_zone_setpoint') }}"
+          # After a restart only a start it missed: a run under way has its
+          # setpoint, and goes only up (see Zone setpoint).
+          - condition: template
+            value_template: >-
+              {{ (trigger.from_state is not none and trigger.from_state.state == 'off')
+                 or states('sensor.home_optimizer_zone_setpoint') | float(0)
+                    > state_attr(living, 'temperature') | float(99) }}
         sequence:
           - variables:
               message: >-
@@ -367,8 +388,13 @@ actions:
                   if has_value('sensor.home_optimizer_zone_rest_setpoint') }}
               # Handed over from hot water the zone goes on in the tank's last
               # quarter hour: told with the tank's end instead (see DHW end).
+              # In a dry run that end is told 30 s after the tank's status.
               dhw_running: >-
-                {{ (dry_run and is_state('binary_sensor.home_optimizer_dhw_status', 'on'))
+                {% set dhw = states.binary_sensor.home_optimizer_dhw_status %}
+                {% set zone = states.binary_sensor.home_optimizer_zone_status %}
+                {{ (dry_run and dhw is not none
+                    and (dhw.state == 'on'
+                         or zone.last_changed - dhw.last_changed < timedelta(seconds=30)))
                    or (not dry_run and is_state(dhw_switch, 'off')) }}
           - if:
               - condition: template
@@ -413,8 +439,13 @@ actions:
               message: >-
                 Optimizer zone stop, living room
                 {{ state_attr(living, 'current_temperature') }} °C
-          # Handed over to the tank: told with its start (see DHW start).
+          # Handed over to the tank: told with its start (see DHW start). Not
+          # told after a restart, which may well have been between runs.
           - if:
+              - condition: template
+                value_template: >-
+                  {{ trigger.from_state is not none
+                     and trigger.from_state.state == 'on' }}
               - condition: state
                 entity_id: binary_sensor.home_optimizer_dhw_status
                 state: "off"
