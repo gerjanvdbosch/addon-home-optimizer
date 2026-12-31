@@ -467,12 +467,17 @@ class AttributeSeriesLoader(InfluxLoader):
         # (confirmed on real data: Open-Meteo left the first two hours of the
         # local day empty). Only a forecast published before those hours covers
         # them, so the newest of those fills them in; where both cover a time,
-        # the newer forecast wins.
+        # the newer forecast wins. A request over before then is of an earlier
+        # day: the newest by its end covers it, a later one no longer may.
         if frame["time"].iloc[0] > start:
             earlier = self._frame(
                 definition,
                 self._published(
-                    definition, sensors, time_sensor, start, frame["time"].iloc[0]
+                    definition,
+                    sensors,
+                    time_sensor,
+                    start,
+                    min(end, frame["time"].iloc[0]),
                 ),
             )
 

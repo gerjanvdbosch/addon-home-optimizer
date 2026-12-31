@@ -406,7 +406,7 @@ Home Optimizer writes the following entities to Home Assistant:
 | `sensor.home_optimizer_heat_pump_energy_{today,tomorrow}` | Heat pump electricity of the day (kWh)                                                     |
 | `sensor.home_optimizer_baseload_energy_{today,tomorrow}`  | Electricity of the rest of the house of the day (kWh)                                      |
 | `sensor.home_optimizer_grid_energy_{today,tomorrow}`      | Net grid import of the day (kWh): import minus export, negative when exporting more        |
-| `sensor.home_optimizer_saved_month`                       | Saved on this month's bill by when the heat pump ran, against running evenly all day (EUR) |
+| `sensor.home_optimizer_saved_month`                       | Saved this month against running the heat pump without regard to prices or own sun (EUR)    |
 
 The day sensors' `today` is measured up to now and planned for the rest of the day,
 `tomorrow` is planned.

@@ -20,6 +20,7 @@ from domain.sensors import SensorReference
 from domain.state import Plan, SeriesPoint, State, ZoneHabit
 from domain.time import local_day_start, to_local_time
 from features.boiler import BoilerThermalIdentifier
+from features.saving import DayRuns
 
 START = datetime(2026, 9, 17, 10, 0, tzinfo=UTC)
 TIMES = [START + timedelta(minutes=15 * i) for i in range(4)]
@@ -1546,6 +1547,9 @@ def test_the_measured_day_counts_import_and_export_per_minute():
     assert quarters["import"].iloc[0] == pytest.approx(7 * 500.0 / 60000.0)
     assert quarters["export"].iloc[0] == pytest.approx(7 * 500.0 / 60000.0)
     assert quarters["heating"].iloc[0] == pytest.approx(15 * 800.0 / 60000.0)
+    # Without the run all of it was exported.
+    assert quarters["idle_import"].iloc[0] == 0.0
+    assert quarters["idle_export"].iloc[0] == pytest.approx(15 * 800.0 / 60000.0)
     # No boiler calibrated here: the flow as read.
     assert quarters["heating_heat"].iloc[0] == pytest.approx(
         15 * water_w_per_k(10.0) * 5.0 / 60000.0
@@ -1654,8 +1658,9 @@ def test_the_day_costs_are_one_table_with_today_measured_and_planned(caplog):
 def test_the_months_saving_adds_each_finished_day_once():
     """Three quarter hours a day, import 0.1 and export 0.08 EUR/kWh: 1 kWh and
     4 kWh of heat each heating, bought, and cooling, half on own sun, then 0.5 kWh
-    of sun exported. Drawn evenly, 2/3 kWh each, the runs would have used that sun:
-    1 kWh imported instead of 1.5, nothing exported - these saved less than nothing.
+    of sun exported. Blind to the price both runs would have used the spare sun:
+    1 kWh imported instead of 1.5, nothing exported. Blind to the sun as well they
+    would have run as they did: nothing saved, what the sun gives lost again.
     A day without published prices is left out, not priced by a forecast, and
     the 1st still shows the month before."""
 
@@ -1687,10 +1692,22 @@ def test_the_months_saving_adds_each_finished_day_once():
         frame["cooling"], frame["cooling_heat"] = [0.0, 1.0, 0.0], [0.0, 4.0, 0.0]
         frame["import"], frame["solar"] = [1.0, 0.5, 0.0], [0.0, 0.5, 0.5]
         frame["export"] = [0.0, 0.0, 0.5]
+        frame["idle_import"], frame["idle_export"] = 0.0, [0.0, 0.5, 0.5]
         return Optimization.costed(frame, [0.1] * 3, [0.08] * 3)
 
     optimization._published = published  # type: ignore[method-assign]
     optimization.measured_energy = measured  # type: ignore[method-assign]
+    optimization.day_runs = lambda *args: [  # type: ignore[method-assign]
+        DayRuns(
+            electricity_kwh=np.array(electricity),
+            outdoor_c=np.zeros(3),
+            supply_c=np.zeros(3),
+            cop_model=None,
+            decay_per_s=0.0,
+            due=3,
+        )
+        for electricity in ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    ]
     optimization._price = lambda key, price, state, times: (
         (  # type: ignore[method-assign]
             0.1 if key == "import" else 0.08,
@@ -1700,7 +1717,7 @@ def test_the_months_saving_adds_each_finished_day_once():
 
     def publish(day, month=11):
         now = datetime(2026, month, day, 12).astimezone()
-        optimization.publish_month(config, state, now)  # type: ignore[arg-type]
+        optimization.publish_month(config, state, None, now)  # type: ignore[arg-type]
         return home_assistant.states[Optimization.MONTH_ENTITY]
 
     # The 4th: the 1st to the 3rd finished, one a plan, then nothing more.
@@ -1710,13 +1727,15 @@ def test_the_months_saving_adds_each_finished_day_once():
     assert [day.day for day in measured_days] == [1, 3]
     assert state.saved_month is not None and state.saved_month.through.day == 3
     cost = 0.1 + 0.5 * 0.1 + 0.5 * 0.08
-    saved = 1.0 * 0.1 - (1.5 * 0.1 - 0.5 * 0.08)
-    assert state.saved_month.saved_eur == pytest.approx(2 * saved)
-    assert value == f"{2 * saved:.2f}"
+    by_price = 1.0 * 0.1 - (1.5 * 0.1 - 0.5 * 0.08)
+    assert state.saved_month.saved_eur == pytest.approx(0.0)
+    assert float(value) == 0.0
+    assert attributes["saved_price_eur"] == pytest.approx(2 * by_price)
+    assert attributes["saved_solar_eur"] == pytest.approx(-2 * by_price)
     assert (attributes["month"], attributes["days"]) == ("2026-11", 2)
     assert attributes["solar_percentage"] == 25
     assert attributes["electricity_price"] == pytest.approx(cost / 2.0)
-    assert attributes["saved_percentage"] == round(100 * saved / (cost + saved))
+    assert attributes["saved_percentage"] == 0
     assert attributes["thermal_price"] == pytest.approx(cost / 8.0, abs=1e-4)
 
     # The 1st is still about the month before, the 2nd starts a new one.

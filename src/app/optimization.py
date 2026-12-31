@@ -3,7 +3,7 @@ import hashlib
 import logging
 import math
 from collections.abc import Callable, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -56,6 +56,13 @@ from features.price import (
     on_quarters,
     predict_price,
     published_prices,
+)
+from features.saving import (
+    RUNS,
+    DayRuns,
+    day_saving,
+    run_readings,
+    runs_per_mode,
 )
 from features.tap import TapForecaster
 from infrastructure.home_assistant import HomeAssistant
@@ -1388,8 +1395,6 @@ class Optimization:
     # What draws the electricity (see costed).
     CONSUMERS = ("dhw", "heating", "cooling", "standby", "house")
     HEAT_PUMP = ("dhw", "heating", "cooling", "standby")
-    # The modes the compressor runs in, each moving heat.
-    RUNS = ("dhw", "heating", "cooling")
 
     @classmethod
     def costed(cls, frame: pd.DataFrame, import_price, export_price) -> pd.DataFrame:
@@ -1455,7 +1460,7 @@ class Optimization:
                 ),
             )
 
-        self.publish_month(config, state, now)
+        self.publish_month(config, state, optimizer, now)
 
         step = timedelta(hours=optimizer.config.step_hours)
         logger.info(
@@ -1537,7 +1542,7 @@ class Optimization:
                 {
                     **{f"{c}_kwh": total(c) for c in self.HEAT_PUMP},
                     # The heat those runs moved, beside their electricity.
-                    **{f"{m}_heat_kwh": total(f"{m}_heat") for m in self.RUNS},
+                    **{f"{m}_heat_kwh": total(f"{m}_heat") for m in RUNS},
                 },
             ),
             ("baseload_energy", "house", "kWh", "energy", "kwh", {}),
@@ -1575,62 +1580,57 @@ class Optimization:
             heat = float(frame[[f"{m}_heat" for m in modes]].sum().sum())
             return round(heat / electricity, 2) if electricity > 0.0 else None
 
-        whole = cop(self.RUNS)
+        whole = cop(RUNS)
         self.home_assistant.set_state(
             self.DAY_ENTITY.format("cop", name),
             "unknown" if whole is None else f"{whole:.2f}",
             {
                 "friendly_name": f"Home Optimizer COP {name}",
                 "state_class": "measurement",
-                "measured": cop(self.RUNS, measured),
-                "planned": cop(self.RUNS, planned),
-                **{f"{m}_cop": cop([m]) for m in self.RUNS},
+                "measured": cop(RUNS, measured),
+                "planned": cop(RUNS, planned),
+                **{f"{m}_cop": cop([m]) for m in RUNS},
             },
         )
 
-    @staticmethod
-    def month_day(
+    def day_runs(
+        self,
+        config: Config,
+        optimizer: MPCOptimizer,
         measured: pd.DataFrame,
-        import_price: Sequence[float],
-        export_price: Sequence[float],
-    ) -> dict[str, float]:
-        """What a finished day's runs add to the month (see HeatPumpMonth),
-        from its quarter hours (see measured_energy) and their prices.
-        Standby left out, as in the day's COP: no run's, so no timing's.
+        start: datetime,
+        end: datetime,
+    ) -> list[DayRuns]:
+        """A finished day's runs per mode (see features.saving.runs_per_mode),
+        with the day's readings and the configured schedules they answer to."""
 
-        The saving is the whole house's bill, not the runs' share of it: sun
-        the runs took from the house, which then imported, saves nothing. Both
-        bills net within the quarter hour, so they differ by the timing only."""
+        quarters = [t.to_pydatetime() for t in measured["time"]]
 
-        runs = list(Optimization.RUNS)
-        electricity = measured[runs].sum(axis=1)
-        drawn = measured["import"] - measured["export"] + measured["solar"]
-        # Each consumer draws the step's mix of sun and grid (see costed).
-        sun = (1.0 - measured["import"] / drawn.where(drawn > 0.0)).fillna(0.0)
-        grid = measured["import"] - measured["export"]
+        def wanted(schedule: float | list[tuple[time, float]]) -> np.ndarray:
+            points = self.state_manager.resolve_schedule(schedule, quarters)
+            return np.array([point.value for point in points])
 
-        def bill(grid: pd.Series) -> float:
-            return float(
-                (grid * np.where(grid > 0.0, import_price, export_price)).sum()
-            )
+        heating, cooling = (config.building.comfort(mode) for mode in (False, True))
 
-        return {
-            "electricity_kwh": float(electricity.sum()),
-            "solar_kwh": float((electricity * sun).sum()),
-            "thermal_kwh": float(measured[[f"{m}_heat" for m in runs]].sum().sum()),
-            "cost_eur": float(measured[[f"{m}_cost" for m in runs]].sum().sum()),
-            "saved_eur": bill(grid - electricity + electricity.mean()) - bill(grid),
-        }
+        return runs_per_mode(
+            measured,
+            self.loader.load(run_readings(config), start, end),
+            optimizer,
+            tank_wanted_c=wanted(config.heat_pump.boiler.target_temperature),
+            heating_wanted_c=wanted(heating[0]) if heating else None,
+            cooling_wanted_c=wanted(cooling[0]) if cooling else None,
+        )
 
-    def publish_month(self, config: Config, state: State, now: datetime) -> None:
-        """What the runs saved (EUR) by when they ran, over drawing the same
-        electricity evenly over each day: the house's bill against its bill
-        then (see month_day). Over the finished days of the month yesterday
-        lies in, so the 1st still shows the whole month before. In what the
-        runs cost, own sun costs what it would have earned exported (see
-        costed). With it what a kWh of heat they moved cost - into the house
-        and the tank, or out of the house cooling: a run at a dearer hour may
-        pay in its COP.
+    def publish_month(
+        self, config: Config, state: State, optimizer: MPCOptimizer, now: datetime
+    ) -> None:
+        """What the runs saved (EUR) by knowing the hours' prices and own sun:
+        the house's bill against its bill with the same heat moved blind to
+        both, and how much of that each gives (see features.saving). Over the
+        finished days of the month yesterday lies in, so the 1st still shows the
+        whole month before. With it what the runs added to the bill and what a
+        kWh of heat they moved cost - into the house and the tank, or out of the
+        house cooling: a run at a dearer hour may pay in its COP.
 
         A day is added once, at most one a plan: a state lost mid-month
         catches up over the next plans, not in one long job. A day whose
@@ -1667,10 +1667,18 @@ class Optimization:
 
                 if not measured.empty:
                     quarters = [t.to_pydatetime() for t in measured["time"]]
-                    added = self.month_day(
+                    import_price, export_price = (
+                        np.array(self._price(key, price, state, quarters))
+                        for key, price in (
+                            ("import", prices.import_),
+                            ("export", prices.export),
+                        )
+                    )
+                    added = day_saving(
                         measured,
-                        self._price("import", prices.import_, state, quarters),
-                        self._price("export", prices.export, state, quarters),
+                        self.day_runs(config, optimizer, measured, start, end),
+                        import_price,
+                        export_price,
                     )
                     month = month.model_copy(
                         update={
@@ -1699,6 +1707,8 @@ class Optimization:
                 "thermal_kwh": round(month.thermal_kwh, 2),
                 "electricity_kwh": round(month.electricity_kwh, 2),
                 "cost_eur": round(month.cost_eur, 2),
+                "saved_solar_eur": round(month.saved_solar_eur, 2),
+                "saved_price_eur": round(month.saved_eur - month.saved_solar_eur, 2),
                 "saved_percentage": percentage(
                     month.saved_eur, month.cost_eur + month.saved_eur
                 ),
@@ -1961,18 +1971,21 @@ class Optimization:
             )
             * (frame["supply"].astype(float) - frame["return"].astype(float))
         ).fillna(0.0) * kwh
+        runs = power.where(mode.isin([getattr(states, name) for name in RUNS]), 0.0)
+        # The grid meter as it was, and without the runs (see features.saving).
+        meters = {"": grid, "idle_": grid - runs}
         minutes = pd.DataFrame(
             {
-                "import": grid.clip(lower=0.0) * kwh,
-                "export": (-grid).clip(lower=0.0) * kwh,
+                **{
+                    f"{name}{way}": (sign * meter).clip(lower=0.0) * kwh
+                    for name, meter in meters.items()
+                    for way, sign in (("import", 1.0), ("export", -1.0))
+                },
                 "solar": frame["solar"].astype(float).clip(lower=0.0) * kwh,
                 "dhw": power.where(mode == states.dhw, 0.0) * kwh,
                 "heating": power.where(mode == states.heating, 0.0) * kwh,
                 "cooling": power.where(mode == states.cooling, 0.0) * kwh,
-                "standby": power.where(
-                    ~mode.isin([states.dhw, states.heating, states.cooling]), 0.0
-                )
-                * kwh,
+                "standby": (power - runs) * kwh,
                 "house": (grid + frame["solar"].astype(float) - power) * kwh,
                 "dhw_heat": heat.where(mode == states.dhw, 0.0),
                 "heating_heat": heat.where(mode == states.heating, 0.0),

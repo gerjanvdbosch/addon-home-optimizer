@@ -58,7 +58,9 @@ class _Resolver:
         )
 
 
-def _load(influx) -> list[tuple[datetime, float]]:
+def _load(
+    influx, end=datetime(2026, 9, 19, tzinfo=UTC)
+) -> list[tuple[datetime, float]]:
     definition = AttributeSeriesDefinition(
         name="open_meteo",
         sensor=SensorAttributesReference(
@@ -67,9 +69,7 @@ def _load(influx) -> list[tuple[datetime, float]]:
         attributes=["temperature"],
     )
 
-    frame = AttributeSeriesLoader(influx, _Resolver()).load(
-        definition, LOAD_START, datetime(2026, 9, 19, tzinfo=UTC)
-    )
+    frame = AttributeSeriesLoader(influx, _Resolver()).load(definition, LOAD_START, end)
 
     return list(zip(frame["time"], frame["temperature"], strict=True))
 
@@ -107,6 +107,22 @@ def test_without_an_earlier_forecast_only_the_newest_one_is_used():
             return []
 
     assert _load(_Only())[0] == (datetime(2026, 9, 18, 0, tzinfo=UTC), 13.8)
+
+
+def test_an_earlier_days_hours_come_from_what_was_published_by_its_end():
+    """Later lists no longer hold that day: the newest one before today's does
+    not cover it either, once it is more than a day back."""
+
+    end = datetime(2026, 9, 17, 22, tzinfo=UTC)
+    asked = []
+
+    class _Asked(_Influx):
+        def find_series(self, measurement, entity_id, field, start, end, **kwargs):
+            asked.append(end)
+            return super().find_series(measurement, entity_id, field, start, end)
+
+    assert _load(_Asked(), end)[0] == (LOCAL_MIDNIGHT, 14.8)
+    assert set(asked) == {end}
 
 
 def test_a_reading_counts_for_as_long_as_it_held():

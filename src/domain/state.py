@@ -255,14 +255,17 @@ class HeatPumpMonth(BaseModel):
     through: date
     days: int = 0
     electricity_kwh: float = 0.0
-    # The part of that electricity the own sun gave.
+    # The part of that electricity from own sun, exported without the runs.
     solar_kwh: float = 0.0
     # Moved either way: into the house and the tank, or out of it cooling.
     thermal_kwh: float = 0.0
+    # What the runs added to the house's bill.
     cost_eur: float = 0.0
-    # What the house's bill would have been higher with the same electricity
-    # drawn evenly over each day.
+    # What the house's bill would have been higher with the same heat moved
+    # blind to the hours' prices and own sun (see features.saving), and the
+    # part of it the sun gives: the rest is the prices'.
     saved_eur: float = 0.0
+    saved_solar_eur: float = 0.0
 
 
 class State(BaseModel):
