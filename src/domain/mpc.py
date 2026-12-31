@@ -240,6 +240,10 @@ class MPCInput:
     # plan starts does (see MPCOptimizer._zone_held). 0 without one, and for
     # a run the tank handed over, which may run a single step.
     space_elapsed_hours: float = 0.0
+    # How long ago hot water handed over the floor run under way (hours), None
+    # for any other and once it has defrosted since: its defrost is still to
+    # come (see HeatPumpCOPModel.start_defrost_max).
+    space_handover_hours: float | None = None
     # Whether the zone is cooled rather than heated: the heat pump serves the
     # floor in the one mode it is set to (see HeatPumpConfig.mode).
     zone_cooling: bool = False

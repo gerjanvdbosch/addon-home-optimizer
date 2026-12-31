@@ -862,6 +862,66 @@ def test_a_floor_run_counts_from_the_compressors_start_on_the_zone():
     assert hours(handed, running) == 0.0
 
 
+def test_a_run_hot_water_hands_over_waits_for_its_defrost_until_it_came():
+    def at(minutes: float) -> datetime:
+        return START + timedelta(minutes=minutes)
+
+    handed = [
+        SeriesPoint(time=at(0), value="SWW"),
+        SeriesPoint(time=at(60), value="Verwarmen"),
+    ]
+    running = [SeriesPoint(time=at(0), value=40.0)]
+
+    def hours(states, defrost=()) -> float | None:
+        return Optimization.zone_handover_hours(
+            states, running, "Verwarmen", "SWW", at(75), defrost
+        )
+
+    assert hours(handed) == pytest.approx(0.25)
+    # One in the hot water run is not the hand-over's.
+    assert hours(handed, [SeriesPoint(time=at(12), value=True)]) == pytest.approx(0.25)
+    assert hours(handed, [SeriesPoint(time=at(72), value=True)]) is None
+    assert hours([SeriesPoint(time=at(0), value="Uit"), handed[1]]) is None
+
+
+def test_a_hand_overs_defrost_is_expected_when_it_comes():
+    zone = HeatPumpCOPModel(
+        0.45,
+        5.0,
+        4.0,
+        defrost_heat_j=1.8e6,
+        start_defrost_max=0.8,
+        handover_defrost_s=(840.0, 1560.0),
+    )
+    result = SimpleNamespace(
+        schedule=(1, 0, 0, 0),
+        space_schedule=(0, 1, 1, 1),
+        electrical_power_w=(2000.0, 0.0, 0.0, 0.0),
+        space_electrical_w=(0.0, 1000.0, 1000.0, 1000.0),
+    )
+    data = SimpleNamespace(
+        outdoor_temperature_forecast=(-30.0,) * 4,
+        first_step_hours=None,
+        zone_cooling=False,
+        boiler_on_current=True,
+        space_on_current=False,
+        space_handover_hours=None,
+    )
+    optimizer = SimpleNamespace(
+        config=MPCConfig(), cop_model=None, space_cop_model=zone
+    )
+    planned = Optimization.planned_defrosts(  # type: ignore[arg-type]
+        result, data, [START + timedelta(minutes=15 * k) for k in range(4)], optimizer
+    )
+
+    assert list(planned["defrosts"]) == pytest.approx(
+        [0.0, 0.8 / 12, 0.8 * 11 / 12, 0.0]
+    )
+    assert list(planned["defrost_heat_kwh"]) == pytest.approx(
+        [0.0, 0.4 / 12, 0.4 * 11 / 12, 0.0]
+    )
+
+
 def test_a_floor_run_keeps_its_start_through_a_defrost():
     """0 Hz in a defrost is no new start: the run counts from the compressor's
     start before it, not from its restart after."""
@@ -1975,6 +2035,7 @@ def test_the_days_defrosts_are_measured_and_expected():
         zone_cooling=False,
         boiler_on_current=False,
         space_on_current=False,
+        space_handover_hours=None,
     )
     optimizer = SimpleNamespace(
         config=MPCConfig(), cop_model=frosting, space_cop_model=frosting

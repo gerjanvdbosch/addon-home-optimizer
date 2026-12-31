@@ -4380,6 +4380,16 @@ class MPCOptimizer:
             for k in range(num_steps)
         ]
 
+        # The heat a hand-over's own defrost takes back, at each step's outdoor
+        # temperature (J; see HeatPumpCOPModel.handover_defrosts).
+        handover_defrost_j = [
+            self.space_cop_model.handover_defrosts(float(outdoor_c[k]))
+            * self.space_cop_model.defrost_heat_j
+            if self.space_cop_model is not None and not cooling and outdoor_c
+            else 0.0
+            for k in range(num_steps)
+        ]
+
         def floor_w(k: int):
             """The heat the floor takes in step k (W)."""
 
@@ -4395,9 +4405,20 @@ class MPCOptimizer:
                     + handover_j / (dt_hours[k] * 3600.0) * (model.zone_from_tank[k])
                 )
 
-            return heat_w
+            return heat_w - sum(w * on for w, on in handover_defrost_w[k])
 
-        if handover_j:
+        def both(name: str, a, b):
+            """a * b, exact for the binaries."""
+
+            product = pyo.Var(bounds=(0.0, 1.0))
+            model.add_component(name, product)
+
+            for bound in (product <= a, product <= b, product >= a + b - 1):
+                model.zone_constraints.add(bound)
+
+            return product
+
+        if handover_j or any(handover_defrost_j):
             # space_on * boiler_on the step before, exact for the binaries.
             # Not in the step under way: with no step before it in the plan,
             # its heat would lie above the flat-out rollout below, which bounds
@@ -4414,6 +4435,45 @@ class MPCOptimizer:
                     >= model.space_on[k] + model.boiler_on[k - 1] - 1,
                 ):
                     model.zone_constraints.add(bound)
+
+        # That defrost per step, as (W, on) terms: the part of the time it comes
+        # in (see HeatPumpCOPModel.handover_defrost_s) that falls in the step.
+        # A run stopped before then keeps the tank's loop heat and does
+        # without, and one going on makes up for it - which of the two, or no
+        # run, the rooms' need decides. The run hot water hands over in the
+        # step under way, or did just before it, by its own time.
+        handover_defrost_w: list[list[tuple]] = [[] for _ in range(num_steps)]
+        since_h = 0.0 if data.boiler_on_current else data.space_handover_hours
+        handovers = []
+
+        if any(handover_defrost_j):
+            handovers = [(k, 0.0, model.zone_from_tank[k]) for k in range(1, num_steps)]
+
+            if since_h is not None:
+                handovers.append((0, since_h, model.space_on[0]))
+
+        for start, after_h, handed_over in handovers:
+            for k in range(start, num_steps):
+                if after_h * 3600.0 >= self.space_cop_model.handover_defrost_s[1]:
+                    break
+
+                share = self.space_cop_model.handover_defrost_share(
+                    after_h, dt_hours[k]
+                )
+                after_h += dt_hours[k]
+
+                if share and handover_defrost_j[k]:
+                    on = (
+                        both(
+                            f"handed_over_{start}_on_{k}",
+                            handed_over,
+                            model.space_on[k],
+                        )
+                        if k > start
+                        else handed_over
+                    )
+                    loss_w = handover_defrost_j[k] / (dt_hours[k] * 3600.0)
+                    handover_defrost_w[k].append((share * loss_w, on))
 
         if ramp_seconds:
             # |Q| * (the zone starts the compressor), exact: the start is 0 or 1

@@ -285,10 +285,38 @@ actions:
           - condition: state
             entity_id: binary_sensor.home_optimizer_dhw_status
             state: "on"
-          - condition: template
-            value_template: >-
-              {{ (dry_run and trigger.id == 'dhw_start')
-                 or (not dry_run and is_state(dhw_switch, 'on')) }}
+          - condition: or
+            conditions:
+              - condition: template
+                value_template: "{{ dry_run and trigger.id == 'dhw_start' }}"
+              # The block on while a plan still being published wants hot
+              # water: a start to make, or one missed (see Plan). Not one put
+              # on by hand since the plan's start, nor on the last plan of an
+              # add-on gone quiet: the tank would be heated twice. And not with
+              # the setpoint out of reach: Home Assistant passes over an
+              # unavailable entity without an error, and the run would stop on
+              # the last run's setpoint.
+              - &dhw_due
+                condition: template
+                value_template: >-
+                  {% set block = states[dhw_switch] %}
+                  {% set plan = states.binary_sensor.home_optimizer_dhw_status %}
+                  {{ not dry_run and block is not none and plan is not none
+                     and block.state == 'on' and plan.state == 'on'
+                     and now() - plan.last_reported < timedelta(minutes=30)
+                     and (block.last_changed < plan.last_changed
+                          or block.context.user_id is none)
+                     and states(dhw_setpoint) != 'unavailable' }}
+              # The block still off from the run before (its end takes 10
+              # minutes) and the heat pump not on hot water: this run's
+              # setpoint, not the last one's.
+              - condition: template
+                value_template: >-
+                  {{ not dry_run and trigger.id == 'dhw_start'
+                     and is_state(dhw_switch, 'off')
+                     and heat_pump_states.dhw is defined
+                     and states(heat_pump) in heat_pump_states.values()
+                                              | reject('eq', heat_pump_states.dhw) }}
         sequence:
           # Handed over from the floor, the zone's stop told here too: one
           # message, not two at once (see Zone stop). The zone's status may
@@ -554,18 +582,11 @@ actions:
                 data:
                   value: "{{ zone_bias_value | float | round(1) }}"
           # A hot water start missed, made again for as long as the plan wants
-          # it: the block still on from before the plan's start. On since, it
-          # is the run's end (see DHW end), and the tank is not heated twice.
-          # Not lifted where the setpoint fails: the run would not stop on it.
+          # it (see DHW start). Not lifted where the setpoint fails: the run
+          # would not stop on it.
           - continue_on_error: true
             if:
-              - condition: template
-                value_template: >-
-                  {% set block = states[dhw_switch] %}
-                  {% set plan = states.binary_sensor.home_optimizer_dhw_status %}
-                  {{ not dry_run and block is not none and plan is not none
-                     and block.state == 'on' and plan.state == 'on'
-                     and block.last_changed < plan.last_changed }}
+              - *dhw_due
             then:
               - *dhw_setpoint
               - *dhw_lift

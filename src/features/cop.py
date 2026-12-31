@@ -32,7 +32,7 @@ class DefrostFit(NamedTuple):
     """What HeatPumpCOPIdentifier._defrost reads from the runs: the fields of
     HeatPumpCOPModel they set (see defrost_max_rate_per_h, frost_coil_c and
     frost_shares), each defrost's span from its start until its heat is
-    back (thaws), and the chance a start from rest defrosts (see
+    back (thaws), and the chance a run's start defrosts (see
     start_defrost_max)."""
 
     max_rate_per_h: float = 0.0
@@ -46,6 +46,7 @@ class DefrostFit(NamedTuple):
     start_max: float = 0.0
     start_half_outdoor_c: float = 0.0
     start_width_k: float = 1.0
+    handover_s: tuple[float, ...] = ()
 
 
 class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
@@ -663,6 +664,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             start_defrost_max=defrosts.start_max,
             start_defrost_half_outdoor_c=defrosts.start_half_outdoor_c,
             start_defrost_width_k=defrosts.start_width_k,
+            handover_defrost_s=defrosts.handover_s,
             supply_overshoot_k=overshoot_k,
             supply_overshoot_gone_rise_k=overshoot_gone_rise_k,
         )
@@ -713,9 +715,9 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             self.model.frost_approach_k,
         )
         logger.info(
-            "Heat pump COP calibration (%s): a start from rest defrosts in its "
-            "start-up at most %.2f of the time, half that at %.1f degC outdoor "
-            "(spread %.1f K)",
+            "Heat pump COP calibration (%s): a start from rest (heating: handed "
+            "over by hot water) defrosts at most %.2f of the time, half that at "
+            "%.1f degC outdoor (spread %.1f K)",
             self.mode,
             self.model.start_defrost_max,
             self.model.start_defrost_half_outdoor_c,
@@ -1418,8 +1420,7 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         starts = running & ~np.r_[False, running[:-1]]
         run_id = np.cumsum(starts)
         cold = self._cold_starts(df)
-        previous = np.r_[None, df["state"].to_numpy()[:-1]]
-        handed_over = starts & (previous == self.states.dhw)
+        handed_over = self._handed_over(df)
         in_mode = running.copy()
         running = running & np.isin(run_id, run_id[cold])
         booster = booster_active(df, self.mode).to_numpy(dtype=bool)
@@ -1576,6 +1577,14 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
 
         return self._steps(pd.Series(at_c), pd.Series(power))
 
+    def _handed_over(self, readings: pd.DataFrame) -> np.ndarray:
+        """Where hot water hands a heating run over, in _minute_readings."""
+
+        state = readings["state"].to_numpy()
+        previous = np.r_[None, state[:-1]]
+
+        return (state == self.states.heating) & (previous == self.states.dhw)
+
     def _minute_readings(self, df: pd.DataFrame) -> pd.DataFrame:
         """The readings as loaded, in time order, one per time: the rates
         bridged over reporting gaps (see _bridge_reporting_gaps), the
@@ -1639,9 +1648,10 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
         with heating gave 7.4). Without it, the line's three likewise, on this
         mode's minutes.
 
-        For the tank, the chance a start from rest defrosts within its
-        start-up, by maximum likelihood over those starts (see
-        HeatPumpCOPModel.start_defrost_max).
+        The chance a run's start defrosts (see
+        HeatPumpCOPModel.start_defrost_max): for the tank a start from rest,
+        for the floor a run hot water hands over, whose defrosts and minutes
+        until then the rate leaves out.
 
         The heat the median of what each defrost leaves short of the steady
         heat in the step before it, until the heat is back - in both modes:
@@ -1668,6 +1678,12 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             & ~np.isnan(outdoor_c)
         )
         thawing = defrost & ~np.r_[False, defrost[:-1]] & running
+        handed_over = np.flatnonzero(self._handed_over(df))
+        window_s = self._handover_window(handed_over, thawing, began, seconds)
+
+        for i in handed_over if window_s else ():
+            counted[i : np.searchsorted(seconds, seconds[i] + window_s[1])] = False
+
         events = np.flatnonzero(thawing & counted)
 
         if len(events) < BoilerThermalIdentifier.MIN_RAMP_RUNS:
@@ -1718,15 +1734,37 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             return none
 
         heat_j = float(np.median(lost_j))
-        # The tank's starts only: its ramp plans their defrost (see
+        # From rest the tank's starts only: its ramp plans their defrost (see
         # BoilerThermalModel.ramp_seconds_at); the floor's start has its own
         # measured power (see start_powers_w), and its few defrosting starts
         # fitted no spread (0.02 K, real data Jun-Dec 2026).
-        start = (
-            self._start_defrost(df, thawing, outdoor_c, seconds)
-            if self.key == "dhw"
-            else DefrostFit()
-        )
+        if self.key == "dhw":
+            start = self._start_defrost(
+                np.flatnonzero(self._cold_starts(df)),
+                self.STARTUP.total_seconds(),
+                thawing,
+                outdoor_c,
+                seconds,
+            )
+        elif window_s:
+            # A run stopped before its defrost could come tells nothing.
+            stopped_s = np.append(seconds[~running], np.inf)
+            thaws_s = np.append(seconds[thawing], np.inf)
+            told = [
+                i
+                for i in handed_over
+                if min(
+                    thaws_s[np.searchsorted(thaws_s, seconds[i])],
+                    seconds[i] + window_s[1],
+                )
+                <= stopped_s[np.searchsorted(stopped_s, seconds[i])]
+            ]
+            start = self._start_defrost(
+                np.array(told, dtype=int), window_s[1], thawing, outdoor_c, seconds
+            )._replace(handover_s=window_s)
+        else:
+            start = DefrostFit()
+
         coil_c = (
             pd.to_numeric(df["T_coil"], errors="coerce").to_numpy(dtype=float)
             if "T_coil" in df
@@ -1804,29 +1842,62 @@ class HeatPumpCOPIdentifier(SystemIdentifier[HeatPumpCOPModel]):
             thaws=tuple(spans),
         )
 
+    @staticmethod
+    def _handover_window(
+        handed_over: np.ndarray,
+        thawing: np.ndarray,
+        began: np.ndarray,
+        seconds: np.ndarray,
+    ) -> tuple[float, ...]:
+        """From when until when after hot water hands a run over its defrost
+        comes (s, see HeatPumpCOPModel.handover_defrost_s): the first defrost
+        of each such run, as far as it came sooner than the heating itself
+        brings one - the shortest time seen between two defrosts of one
+        compressor run, the controller's interval (real data, Sep-Dec 2026: 39
+        minutes over 81 of them; the first after a hand-over at 14-26 minutes or
+        from 110 on). At any time in between alike, the earliest and the latest
+        are its most likely bounds. () without MIN_RAMP_RUNS of them."""
+
+        run_id = np.cumsum(began)
+        thaws = np.flatnonzero(thawing)
+        same_run = run_id[thaws[1:]] == run_id[thaws[:-1]]
+        between_s = np.diff(seconds[thaws])[same_run]
+
+        if not len(between_s):
+            return ()
+
+        first = np.searchsorted(thaws, handed_over)
+        told = first < len(thaws)
+        runs, first = handed_over[told], thaws[first[told]]
+        after_s = (seconds[first] - seconds[runs])[run_id[first] == run_id[runs]]
+        after_s = after_s[after_s < between_s.min()]
+
+        if len(after_s) < BoilerThermalIdentifier.MIN_RAMP_RUNS:
+            return ()
+
+        # To the end of the minute reading the last one began in.
+        return float(after_s.min()), float(after_s.max()) + 60.0
+
     def _start_defrost(
         self,
-        df: pd.DataFrame,
+        starts: np.ndarray,
+        within_s: float,
         thawing: np.ndarray,
         outdoor_c: np.ndarray,
         seconds: np.ndarray,
     ) -> DefrostFit:
         """A DefrostFit with only start_max, start_half_outdoor_c and
-        start_width_k: the
-        chance a start from rest in this mode (see _cold_starts) defrosts
-        within its start-up, max / (1 + exp((T - half) / width)) at the
+        start_width_k: the chance a run beginning at one of `starts` defrosts
+        within within_s, max / (1 + exp((T - half) / width)) at the
         outdoor temperature it starts at, by maximum likelihood over those
         starts, the maximum a chance (0-1). None of it without
         MIN_RAMP_RUNS starts that did and as many that did not."""
 
-        starts = np.flatnonzero(self._cold_starts(df) & ~np.isnan(outdoor_c))
+        starts = starts[~np.isnan(outdoor_c[starts])]
         thaws_s = seconds[thawing]
         y = np.array(
             [
-                np.any(
-                    (thaws_s >= seconds[i])
-                    & (thaws_s < seconds[i] + self.STARTUP.total_seconds())
-                )
+                np.any((thaws_s >= seconds[i]) & (thaws_s < seconds[i] + within_s))
                 for i in starts
             ],
             dtype=float,

@@ -1422,6 +1422,66 @@ def test_hot_water_defrosts_at_its_own_rate_and_by_its_starts():
     assert model.start_defrost_chance(14.0) < 0.05
 
 
+def test_a_hand_overs_defrosts_are_its_own_chance_not_the_rate():
+    """Heating runs hot water hands over: at 4 degC each defrosts 15 or 20
+    minutes in, at 12 none; one stopped after 10 minutes tells nothing. The
+    long runs from rest defrost twice each, 40 minutes apart, which alone sets
+    the rate."""
+
+    water_w_per_k = (RHO_WATER_KG_PER_L / 60.0) * CP_WATER_J_PER_KG_K * FLOW_LPM
+    rows = []
+    time = pd.Timestamp("2026-11-20 06:00", tz="UTC")
+    # (outdoor degC, hot water min, heating min, the defrosts' minutes in it)
+    runs = (
+        (4.0, 40, 60, (15,)),
+        (4.0, 40, 60, (20,)),
+        (12.0, 40, 60, ()),
+        (12.0, 40, 60, ()),
+        (4.0, 40, 10, ()),
+    ) * 2 + ((4.0, 0, 120, (60, 100)),) * 3
+
+    for outdoor_c, dhw, heating, thaws in runs:
+        for minute in range(dhw + heating + 30):
+            on = minute < dhw + heating
+            into = minute - dhw
+            thawing = on and any(thaw <= into < thaw + 4 for thaw in thaws)
+            heat_w = -2000.0 if thawing else 4000.0
+            rows.append(
+                dict(
+                    time=time,
+                    state=(SWW_STATE if minute < dhw else HEATING_STATE)
+                    if on
+                    else "Uit",
+                    P_el=1200.0 if on else 0.0,
+                    flow_lpm=FLOW_LPM if on else 0.0,
+                    T_supply=30.0 + (heat_w / water_w_per_k if on else 0.0),
+                    T_return=30.0,
+                    temperature=outdoor_c,
+                    compressor_frequency=50.0 if on else 0.0,
+                    defrost=1.0 if thawing else 0.0,
+                    T_coil=-6.0,
+                )
+            )
+            time += pd.Timedelta(minutes=1)
+
+    fit = HeatPumpCOPIdentifier(key="heating")._defrost(pd.DataFrame(rows))
+    model = HeatPumpCOPModel(
+        0.45,
+        5.0,
+        4.0,
+        start_defrost_max=fit.start_max,
+        start_defrost_half_outdoor_c=fit.start_half_outdoor_c,
+        start_defrost_width_k=fit.start_width_k,
+    )
+
+    assert model.start_defrost_chance(4.0) > 0.95
+    assert model.start_defrost_chance(12.0) < 0.05
+    assert fit.handover_s == (15 * 60.0, 21 * 60.0)
+    # 8 runs of 39 minutes past the hand-over's window and 3 of 105 past the
+    # start-up.
+    assert fit.max_rate_per_h == pytest.approx(6 / (8 * 0.65 + 3 * 1.75), rel=0.05)
+
+
 def test_the_compressor_map_is_fitted_outside_the_defrosts():
     """A defrost's reversed heat is no part of the compressor's map: its
     rows and their recovery are left out (see _defrost's thaws), as is the

@@ -137,6 +137,19 @@ def test_unknown_weather_leaves_the_typical_price(identifier):
     assert price[0] == model.price_profile[0, 48]
 
 
+def test_a_public_holiday_is_priced_as_a_day_off(identifier):
+    model = identifier.get_model()
+    # Noon on New Year's Day and the Friday after it, then on Easter Monday and
+    # the Monday after it.
+    noon = pd.DatetimeIndex(
+        ["2027-01-01 12:00", "2027-01-08 12:00", "2027-03-29 12:00", "2027-04-05 12:00"]
+    ).tz_localize("Europe/Amsterdam")
+
+    price = predict_price(model, noon, np.full(4, np.nan), np.full(4, np.nan))
+
+    assert price.tolist() == model.price_profile[[1, 0, 1, 0], 48].tolist()
+
+
 def test_import_and_export_each_take_a_price_sensor():
     """Dynamic, they follow the market price apart: the import with tax and
     margin, the export without."""

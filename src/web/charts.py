@@ -185,7 +185,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
         cols=1,
         shared_xaxes=True,
         vertical_spacing=gap_px / plot_px,
-        subplot_titles=("Power", "Prices", "Zone", "Boiler"),
+        subplot_titles=("Power", "Price", "Zone", "Boiler"),
         row_heights=panels_px,
     )
 

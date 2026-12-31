@@ -508,9 +508,8 @@ class Optimization:
             )
             states = config.heat_pump.states
             mode = states.cooling if inputs["zone_cooling"] else states.heating
-            serving = running = self.zone_running(
-                *heat_pump_changes, mode, state.measurements.heat_pump.defrost
-            )
+            defrost = state.measurements.heat_pump.defrost
+            serving = running = self.zone_running(*heat_pump_changes, mode, defrost)
             # A run the plan stopped is over, though the compressor runs on
             # until the thermostats the blueprint lowers have stopped it: going
             # on is a start again. Seen as under way, the next solve took it up
@@ -525,14 +524,17 @@ class Optimization:
                 space_on_current=running,
                 space_elapsed_hours=(
                     self.zone_run_hours(
-                        *heat_pump_changes,
-                        mode,
-                        states.dhw,
-                        now,
-                        state.measurements.heat_pump.defrost,
+                        *heat_pump_changes, mode, states.dhw, now, defrost
                     )
                     if running
                     else 0.0
+                ),
+                space_handover_hours=(
+                    self.zone_handover_hours(
+                        *heat_pump_changes, mode, states.dhw, now, defrost
+                    )
+                    if running
+                    else None
                 ),
             )
 
@@ -1719,6 +1721,39 @@ class Optimization:
         )
 
     @staticmethod
+    def zone_handover_hours(
+        heat_pump_state: list[SeriesPoint],
+        compressor_frequency: list[SeriesPoint],
+        mode_state: str,
+        dhw_state: str,
+        now: datetime,
+        defrost: Sequence[SeriesPoint] = (),
+    ) -> float | None:
+        """How long ago hot water handed the floor run under way over (see
+        MPCInput.space_handover_hours): zone_run_hours is 0 for such a run
+        only. None for any other, and after a defrost since."""
+
+        since = Optimization.running_since(heat_pump_state, mode_state)
+
+        if (
+            since is None
+            or not any(p.time < since for p in heat_pump_state)
+            or Optimization.zone_run_hours(
+                heat_pump_state,
+                compressor_frequency,
+                mode_state,
+                dhw_state,
+                now,
+                defrost,
+            )
+            > 0.0
+            or any(p.value for p in defrost if p.time >= since)
+        ):
+            return None
+
+        return (now - since).total_seconds() / 3600.0
+
+    @staticmethod
     def planned_defrosts(
         result: MPCResult,
         data: MPCInput,
@@ -1733,8 +1768,10 @@ class Optimization:
         HeatPumpCOPModel.defrost_rate_per_h), split between the tank and the
         zone by their draw as planned_energy splits it, and the tank's start
         from rest its own start-up defrost by its chance (see
-        HeatPumpCOPModel.start_defrost_chance), as its ramp plans it. Cooling's
-        coil is the condenser: none."""
+        HeatPumpCOPModel.start_defrost_chance), as its ramp plans it, and the
+        zone's run hot water hands over its own (see
+        HeatPumpCOPModel.handover_defrosts). Cooling's coil is the condenser:
+        none."""
 
         step_hours = optimizer.config.step_hours
         steps = len(result.schedule)
@@ -1744,6 +1781,8 @@ class Optimization:
             np.array(result.space_electrical_w or (0.0,) * steps, dtype=float)
         )
         rows = []
+        # Since hot water handed the zone's run over (h), None for any other.
+        handed_over_h = 0.0 if data.boiler_on_current else data.space_handover_hours
 
         for k in range(steps):
             hours = (
@@ -1786,6 +1825,22 @@ class Optimization:
                 chance = tank.start_defrost_chance(outdoor[k])
                 defrosts += chance
                 heat_kwh += chance * tank.defrost_heat_j / 3.6e6
+
+            zone = parts[1][0]
+
+            if result.schedule[k]:
+                handed_over_h = 0.0
+            elif not (result.space_schedule and result.space_schedule[k]):
+                handed_over_h = None
+            elif handed_over_h is not None:
+                if zone is not None and outdoor:
+                    count = zone.handover_defrosts(
+                        outdoor[k]
+                    ) * zone.handover_defrost_share(handed_over_h, hours)
+                    defrosts += count
+                    heat_kwh += count * zone.defrost_heat_j / 3.6e6
+
+                handed_over_h += hours
 
             rows.append((times[k], defrosts, frost_hours, heat_kwh, running_hours))
 

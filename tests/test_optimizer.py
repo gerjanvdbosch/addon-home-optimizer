@@ -1887,6 +1887,71 @@ def test_a_zone_run_under_way_hands_the_compressor_to_the_tank_now():
     assert plan_tank(tank).heat_pump_w[0] == pytest.approx(tank.heat_w[0])
 
 
+@pytest.mark.parametrize("handover_h", (None, 0.1))
+def test_a_zone_run_handed_over_by_the_tank_loses_its_defrosts_heat(handover_h):
+    """The floor loses it 10 to 40 minutes after the hand-over, each step the
+    part of that it holds while the run is on: a run handed over in the plan,
+    and one handed over 6 minutes ago."""
+
+    loss_j = 0.3 * 3.6e6
+    target = [10.0] * len(SOLAR_FORECAST_W)
+    target[10] = 45.0
+    data = _zone_input(
+        target_temperature_top=tuple(target),
+        outdoor_temperature_forecast=(0.0,) * len(SOLAR_FORECAST_W),
+        # Cold enough to go on with the run under way, where there is one.
+        zone_target_temperature=(20.0,) * len(SOLAR_FORECAST_W),
+        zone_state=_zone_state(18.0, 18.0),
+        space_on_current=handover_h is not None,
+        space_handover_hours=handover_h,
+    )
+    result = MPCOptimizer(
+        THERMAL_MODEL,
+        MPCConfig(),
+        cop_model=COP_MODEL,
+        building_model=BUILDING_MODEL,
+        space_cop_model=replace(
+            COP_MODEL,
+            start_ramp_seconds=0.0,
+            defrost_heat_j=loss_j,
+            start_defrost_max=1.0,
+            start_defrost_half_outdoor_c=30.0,
+            handover_defrost_s=(600.0, 2400.0),
+        ),
+    ).solve(data)
+    on, tank = result.space_schedule, result.schedule
+    lost_j, since_min = [], None if handover_h is None else 60.0 * handover_h
+
+    for k in range(len(on)):
+        if not on[k]:
+            since_min = 0.0 if tank[k] else None
+
+        if not on[k] or since_min is None:
+            lost_j.append(0.0)
+            continue
+
+        within = min(since_min + 15.0, 40.0) - max(since_min, 10.0)
+        lost_j.append(loss_j * max(0.0, within) / 30.0)
+        since_min += 15.0
+
+    assert handover_h is None or on[0]
+
+    assert any(lost_j), "expected the tank to hand the run to the zone"
+
+    a_d, b_d = discretize_zoh(*zone_state_space(BUILDING_MODEL), 900.0)
+    state = np.array(data.zone_state, dtype=float)
+
+    for k in range(len(on) - 1):
+        floor_w = result.space_heat_w[k] - lost_j[k] / 900.0
+        state = a_d @ state + b_d @ np.array(
+            [0.0, 0.0, 0.0, 0.0, floor_w, 0.0, 0.0, 0.0, 0.0, 0.0]
+        )
+
+        assert float(zone_observation(BUILDING_MODEL) @ state) == pytest.approx(
+            result.zone_temperatures[k + 1], abs=1e-4
+        )
+
+
 def test_a_zone_run_handed_over_by_the_tank_takes_the_loops_heat():
     """The water in the heat pump and its pipes, at the tank's temperature as
     the valve turns, flows on into the floor: the first step of a zone run the

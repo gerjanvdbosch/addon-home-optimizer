@@ -236,9 +236,9 @@ class PriceModel:
     more sun and wind there is than is typical for it."""
 
     # Medians per local quarter hour of the day (96 columns), for a weekday
-    # (row 0) and a weekend day (row 1), over the last weeks before the fit:
-    # the price (EUR/kWh), Solcast's p50 (kW) and the wind's capacity factor
-    # (-).
+    # (row 0) and a day off (row 1: weekend or public holiday), over the last
+    # weeks before the fit: the price (EUR/kWh), Solcast's p50 (kW) and the
+    # wind's capacity factor (-).
     price_profile: np.ndarray
     solar_profile_kw: np.ndarray
     wind_profile: np.ndarray
@@ -713,10 +713,22 @@ class HeatPumpCOPModel:
     # 4-8 degC, 7 of 10 at 8-12, 2 of 6 at 12-16; a run handed over at speed
     # has no such dip). Each costs the water defrost_heat_j (0.53 kWh more
     # short over the start's 45 minutes than one without, against 0.56). 0.0
-    # until calibrated, and for the floor (see HeatPumpCOPIdentifier._defrost).
+    # until calibrated (see HeatPumpCOPIdentifier._defrost).
+    #
+    # Heating: the chance a run hot water hands over defrosts within
+    # handover_defrost_s. The hot water run has frosted the coil and
+    # passed the controller's interval, and the compressor coming down to the
+    # floor's least lets the coil dip (real data, Sep-Dec 2026, 74 hand-overs:
+    # 21 of 27 at or below 7 degC, 5 of 27 at 7-10, none of 20 above, all 14-26
+    # minutes in, where the rate above expects 0.08).
     start_defrost_max: float = 0.0
     start_defrost_half_outdoor_c: float = 0.0
     start_defrost_width_k: float = 1.0
+    # Heating: from when until when after a hand-over that defrost comes (s),
+    # at any time in between alike: the earliest and the latest seen (see
+    # HeatPumpCOPIdentifier._handover_window; real data: 14-26 minutes). ()
+    # until calibrated.
+    handover_defrost_s: tuple[float, ...] = ()
     # Where the coil's own temperature is measured: the coil temperature
     # (degC) at and below which it frosts - the warmest it read the minute
     # before any defrost, so no defrost comes from a clear coil (real data,
@@ -1007,6 +1019,32 @@ class HeatPumpCOPModel:
         )
 
         return float(self.start_defrost_max / (1.0 + np.exp(z)))
+
+    def handover_defrosts(self, outdoor_c: float) -> float:
+        """The defrosts a heating run hot water hands over is expected to take
+        within handover_defrost_s (see start_defrost_max) beyond those
+        defrost_rate_per_h counts there already."""
+
+        if not self.handover_defrost_s:
+            return 0.0
+
+        counted = (
+            self.defrost_rate_per_h(outdoor_c) * self.handover_defrost_s[1] / 3600.0
+        )
+
+        return max(0.0, self.start_defrost_chance(outdoor_c) - counted)
+
+    def handover_defrost_share(self, since_h: float, hours: float) -> float:
+        """The share of handover_defrost_s in the `hours` from since_h after a
+        hand-over (0-1). 0 without."""
+
+        if not self.handover_defrost_s:
+            return 0.0
+
+        begin_h, end_h = (s / 3600.0 for s in self.handover_defrost_s)
+        shared_h = min(since_h + hours, end_h) - max(since_h, begin_h)
+
+        return max(0.0, shared_h) / (end_h - begin_h)
 
     def start_defrost_j(self, outdoor_c: float) -> float:
         """The heat a start from rest is expected to lose to a defrost in its

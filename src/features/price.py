@@ -12,7 +12,10 @@ is typical for it:
 
 with S Solcast's p50 for the own panels (kW) and W the wind's capacity factor
 (-) from Open-Meteo's wind at 10 m, both standing in for the country's.
-Weekdays and weekend days each have their own medians: their demand differs.
+Weekdays and days off - the weekend and the public holidays - each have their
+own medians: their demand differs. As a weekday a holiday came out 1.9 ct/kWh too
+dear, as a day off 0.4 too cheap (23 holidays on weekdays, 2023-2026, walk-forward
+with the weather: MAE 2.4 against 3.2 ct/kWh).
 And r the mean the last published day lay off the rest of this formula, of
 which the share c lasts into the next: gas, outages and demand move the level
 of whole days for days on end, which weeks of medians follow late (real data,
@@ -24,11 +27,12 @@ Saturday, and one day's price spike into the next.
 
 import logging
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Literal
 
 import numpy as np
 import pandas as pd
+from dateutil.easter import easter
 from pydantic import BaseModel
 from scipy.optimize import lsq_linear
 
@@ -51,12 +55,12 @@ PRICE_PERIOD = pd.Timedelta(hours=1)
 SOLCAST_PERIOD = pd.Timedelta(minutes=30)
 WIND_PERIOD = STEP
 
-# Four weeks of each kind of day - 20 weekdays and 8 weekend days per quarter
+# Four weeks of each kind of day - 20 weekdays and 8 days off per quarter
 # hour - so a median one price spike does not move, recent enough to follow
 # the gas price and the season. At least a week of them.
 WINDOW_WEEKS = 4
 MIN_WEEKS = 1
-# Weekdays and weekend days in a week.
+# Weekdays and days off in a week without a holiday.
 DAYS_PER_WEEK = (5, 2)
 
 # Open-Meteo's default wind unit (wind_speed_unit=kmh), which the sensor uses:
@@ -146,14 +150,30 @@ def on_quarters(
     )
 
 
+def _holidays(year: int) -> list[date]:
+    """The Dutch public holidays most of the country has off, those always in
+    the weekend left out."""
+
+    after_easter = (1, 39, 50)  # Easter Monday, Ascension Day, Whit Monday
+
+    return [
+        date(year, 1, 1),
+        date(year, 4, 27),
+        date(year, 12, 25),
+        date(year, 12, 26),
+        *(easter(year) + timedelta(days=days) for days in after_easter),
+    ]
+
+
 def _slots(times: pd.DatetimeIndex) -> tuple[np.ndarray, np.ndarray]:
-    """(0 on a weekday, 1 on a weekend day; the local quarter hour of the day)
-    of each time."""
+    """(0 on a weekday, 1 on a day off, see _holidays; the local quarter hour
+    of the day) of each time."""
 
     local = times.tz_convert(LOCAL_TIMEZONE)
+    holidays = [day for year in set(local.year) for day in _holidays(year)]
 
     return (
-        (local.day_of_week >= 5).astype(int),
+        ((local.day_of_week >= 5) | np.isin(local.date, holidays)).astype(int),
         quarter_of_day(local),
     )
 
@@ -197,7 +217,7 @@ def _typical(series: pd.Series) -> np.ndarray:
 
 
 def _profile(series: pd.Series) -> np.ndarray:
-    """The medians as they stand at the end of `series`: (weekday, weekend) x
+    """The medians as they stand at the end of `series`: (weekday, day off) x
     quarter hour of the day."""
 
     profile = np.full((2, QUARTERS_PER_DAY), np.nan)
@@ -375,7 +395,7 @@ class PriceIdentifier(SystemIdentifier[PriceModel]):
 
         if np.isnan(profile).any():
             raise ValueError(
-                "Prices need at least a week of weekdays and weekend days for "
+                "Prices need at least a week of weekdays and days off for "
                 "the typical price of every quarter hour."
             )
 
