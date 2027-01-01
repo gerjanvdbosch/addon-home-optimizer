@@ -7,8 +7,9 @@ blueprint:
     dry_run:
       name: Dry run
       description: >-
-        Only notifies what the plan would do: switches and thermostats are
-        left alone, and the watchdogs are off. The bias is still set.
+        Only notifies, of what the plan would do and when the heat pump ends
+        its hot water: switches and thermostats are left alone, and the
+        watchdogs are off. The bias is still set.
       default: false
       selector:
         boolean:
@@ -188,15 +189,14 @@ triggers:
                   and now() - plan.last_reported < timedelta(minutes=30)) }}
     for: { minutes: 10 }
     id: dhw_end
-  # Dry run: the heat pump does its own hot water, so the plan's end is told.
-  # The add-on publishes the zone's status just after the tank's: held until
-  # that is in, so a hand-over is told in one message (see Zone start).
+  - trigger: state
+    entity_id: !input heat_pump_state
+    id: heat_pump
   - trigger: state
     entity_id: binary_sensor.home_optimizer_dhw_status
     from: "on"
     to: "off"
-    for: { seconds: 30 }
-    id: dhw_plan_end
+    id: dhw_plan_off
   - trigger: state
     entity_id: binary_sensor.home_optimizer_zone_status
     not_from: "on"
@@ -330,18 +330,30 @@ actions:
                   ~ state_attr(living, 'current_temperature') ~ ' °C'
                   if is_state('binary_sensor.home_optimizer_zone_status', 'on')
                      or (heat_pump_states.heating is defined
-                         and is_state(heat_pump, heat_pump_states.heating)) }}
-          # Sent only with notify devices chosen. One that fails - the phone
-          # renamed or gone - never holds up what comes after it.
-          - &notify
-            repeat:
-              for_each: "{{ notify_devices }}"
-              sequence:
-                - continue_on_error: true
-                  action: >-
-                    notify.mobile_app_{{ device_attr(repeat.item, 'name') | slugify }}
-                  data:
-                    message: "{{ ('[dry run] ' if dry_run else '') ~ message }}"
+                         and states(heat_pump) in [heat_pump_states.heating,
+                                                   heat_pump_states.cooling]) }}
+          # Once a run: not for a plan that left hot water and came back to it
+          # while the heat pump went on with it.
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ not (trigger.id == 'dhw_start' and trigger.from_state is not none
+                          and heat_pump_states.dhw is defined
+                          and is_state(heat_pump, heat_pump_states.dhw)
+                          and states[heat_pump].last_changed
+                              < trigger.from_state.last_changed) }}
+            then:
+              # Sent only with notify devices chosen. One that fails - the phone
+              # renamed or gone - never holds up what comes after it.
+              - &notify
+                repeat:
+                  for_each: "{{ notify_devices }}"
+                  sequence:
+                    - continue_on_error: true
+                      action: >-
+                        notify.mobile_app_{{ device_attr(repeat.item, 'name') | slugify }}
+                      data:
+                        message: "{{ ('[dry run] ' if dry_run else '') ~ message }}"
           - &control
             condition: template
             value_template: "{{ not dry_run }}"
@@ -375,30 +387,18 @@ actions:
             action: switch.turn_off
             target:
               entity_id: !input dhw_switch
+      # The block only: the end is told as it happens (see Heat pump change).
       - alias: DHW end
         conditions:
+          - condition: trigger
+            id: dhw_end
+          - *control
           - condition: template
             value_template: >-
-              {{ (dry_run and trigger.id == 'dhw_plan_end')
-                 or (not dry_run and trigger.id == 'dhw_end'
-                     and is_state(dhw_switch, 'off')
-                     and now() - states[dhw_switch].last_changed
-                         >= timedelta(minutes=10)) }}
+              {{ is_state(dhw_switch, 'off')
+                 and now() - states[dhw_switch].last_changed
+                     >= timedelta(minutes=10) }}
         sequence:
-          # Handed over to the floor, the zone's start told here too: one
-          # message, not two minutes apart (see Zone start).
-          - variables:
-              message: >-
-                Optimizer DHW end, tank
-                {{ states('sensor.home_optimizer_dhw_soc') }} %{{
-                  ', zone on, living room '
-                  ~ states('sensor.home_optimizer_zone_setpoint') ~ ' °C'
-                  ~ (', rest ' ~ states('sensor.home_optimizer_zone_rest_setpoint') ~ ' °C'
-                     if has_value('sensor.home_optimizer_zone_rest_setpoint') else '')
-                  if is_state('binary_sensor.home_optimizer_zone_status', 'on')
-                     and has_value('sensor.home_optimizer_zone_setpoint') }}
-          - *notify
-          - *control
           - action: switch.turn_on
             target:
               entity_id: !input dhw_switch
@@ -425,19 +425,24 @@ actions:
                 {{ states('sensor.home_optimizer_zone_setpoint') }} °C{{
                   ', rest ' ~ states('sensor.home_optimizer_zone_rest_setpoint') ~ ' °C'
                   if has_value('sensor.home_optimizer_zone_rest_setpoint') }}
-              # Handed over from hot water the zone goes on in the tank's last
-              # quarter hour: told with the tank's end instead (see DHW end).
-              # In a dry run that end is told 30 s after the tank's status.
-              dhw_running: >-
+              # Told by the heat pump's own changes instead (see Heat pump
+              # change): still on the plan's hot water, its end to come, or
+              # already heating since the tank's planned run.
+              handed_over: >-
                 {% set dhw = states.binary_sensor.home_optimizer_dhw_status %}
-                {% set zone = states.binary_sensor.home_optimizer_zone_status %}
-                {{ (dry_run and dhw is not none
-                    and (dhw.state == 'on'
-                         or zone.last_changed - dhw.last_changed < timedelta(seconds=30)))
-                   or (not dry_run and is_state(dhw_switch, 'off')) }}
+                {% set pump = states[heat_pump] %}
+                {{ heat_pump_states.dhw is defined and pump is not none
+                   and dhw is not none and trigger.from_state is not none
+                   and ((pump.state == heat_pump_states.dhw
+                         and (dhw.state == 'on'
+                              or dhw.last_changed > pump.last_changed))
+                        or (pump.state in [heat_pump_states.heating,
+                                           heat_pump_states.cooling]
+                            and trigger.from_state.last_changed < pump.last_changed
+                            and pump.last_changed < dhw.last_changed)) }}
           - if:
               - condition: template
-                value_template: "{{ not dhw_running }}"
+                value_template: "{{ not handed_over }}"
             then:
               - *notify
           - *control
@@ -482,12 +487,20 @@ actions:
                 Optimizer zone stop, living room
                 {{ state_attr(living, 'current_temperature') }} °C
           # Handed over to the tank: told with its start (see DHW start). Not
-          # told after a restart, which may well have been between runs.
+          # told after a restart, which may well have been between runs, nor
+          # where the start was not: on and off within the tank's run.
           - if:
               - condition: template
                 value_template: >-
                   {{ trigger.from_state is not none
-                     and trigger.from_state.state == 'on' }}
+                     and trigger.from_state.state == 'on'
+                     and not (heat_pump_states.dhw is defined
+                              and is_state(heat_pump, heat_pump_states.dhw)
+                              and states[heat_pump].last_changed
+                                  < trigger.from_state.last_changed
+                              and states[heat_pump].last_changed
+                                  < states.binary_sensor.home_optimizer_dhw_status
+                                    .last_changed) }}
               - condition: state
                 entity_id: binary_sensor.home_optimizer_dhw_status
                 state: "off"
@@ -508,6 +521,83 @@ actions:
                   entity_id: !input living_climate
                 data:
                   temperature: "{{ states('sensor.home_optimizer_zone_setpoint') | float }}"
+      # What the heat pump decides, not the plan, also told in a dry run: the
+      # tank's end, and the run it goes on with from there. The plan still has
+      # the tank on then, so the zone's status tells neither that run's start
+      # nor, the run after it dropped, its stop (1 Jan 2027: 17:21 to 17:26).
+      # Hot water the plan had no part in is not told: it has no start either.
+      # The tank as its thermostat measures it, where the DHW setpoint is one:
+      # the add-on's level is of its last plan, up to 5 minutes before the end.
+      - alias: Heat pump change
+        conditions:
+          - condition: trigger
+            id: heat_pump
+          - condition: template
+            value_template: >-
+              {% set modes = heat_pump_states %}
+              {% set floor = [modes.heating, modes.cooling] %}
+              {% set old = trigger.from_state %}
+              {% set new = trigger.to_state %}
+              {% set dhw = states.binary_sensor.home_optimizer_dhw_status %}
+              {% set zone = states.binary_sensor.home_optimizer_zone_status %}
+              {{ modes.dhw is defined and old is not none and new is not none
+                 and old.state != new.state and new.state in modes.values()
+                 and dhw is not none
+                 and ((old.state == modes.dhw
+                       and (dhw.state == 'on'
+                            or dhw.last_changed > old.last_changed))
+                      or (zone is not none
+                          and zone.state == 'off'
+                          and ((old.state == modes.off and new.state in floor
+                                and dhw.state == 'on')
+                               or (old.state in floor and new.state == modes.off
+                                   and zone.last_changed < old.last_changed
+                                   and (dhw.state == 'on'
+                                        or dhw.last_changed > old.last_changed))))) }}
+        sequence:
+          - variables:
+              tank: &tank >-
+                {{ state_attr(dhw_setpoint, 'current_temperature')
+                   if dhw_setpoint != '' }}
+              setpoints: >-
+                living room {{ states('sensor.home_optimizer_zone_setpoint') }} °C{{
+                  ', rest ' ~ states('sensor.home_optimizer_zone_rest_setpoint') ~ ' °C'
+                  if has_value('sensor.home_optimizer_zone_rest_setpoint') }}
+              message: >-
+                {% if trigger.from_state.state == heat_pump_states.dhw %}
+                Optimizer DHW end{{
+                  ', tank ' ~ tank ~ ' °C' if tank is number }}{{
+                  ', zone on, ' ~ setpoints
+                  if is_state('binary_sensor.home_optimizer_zone_status', 'on')
+                     or (trigger.to_state.state != heat_pump_states.off
+                         and is_state('binary_sensor.home_optimizer_dhw_status', 'on')) }}
+                {% elif trigger.to_state.state != heat_pump_states.off %}
+                Optimizer zone start, {{ setpoints }}
+                {% else %}
+                Optimizer zone stop, living room
+                {{ state_attr(living, 'current_temperature') }} °C
+                {% endif %}
+          - *notify
+      # The plan's hot water over with the heat pump still in the mode it was
+      # in: taken back, or in a dry run not followed.
+      - alias: DHW cancelled
+        conditions:
+          - condition: trigger
+            id: dhw_plan_off
+          - condition: template
+            value_template: >-
+              {% set pump = states[heat_pump] %}
+              {{ heat_pump_states.dhw is defined and pump is not none
+                 and pump.state in heat_pump_states.values()
+                                   | reject('eq', heat_pump_states.dhw)
+                 and pump.last_changed < trigger.from_state.last_changed }}
+        sequence:
+          - variables:
+              tank: *tank
+              message: >-
+                Optimizer DHW cancelled{{
+                  ', tank ' ~ tank ~ ' °C' if tank is number }}
+          - *notify
       - alias: Zone setpoint
         conditions:
           - condition: trigger

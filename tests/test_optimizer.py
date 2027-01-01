@@ -1,4 +1,5 @@
 import dataclasses
+import itertools
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -1471,17 +1472,26 @@ def test_a_given_start_is_not_put_off_for_a_cheaper_hour(serves, given_hours):
     assert on[0] == (given_hours is not None)
 
 
-def test_a_pause_is_filled_where_cheaper_with_no_time_left():
+@pytest.mark.parametrize("under_way", [False, True])
+def test_a_pause_is_filled_where_cheaper_with_no_time_left(under_way):
     """A plan with a floor run off for half an hour and on again - what a
     solve stopped at its time limit can hand on (27 Nov 2026) - comes out of
     the search filled where that is cheaper than the start, though no time
-    is left for its moves."""
+    is left for its moves. Likewise where the run before the pause is the
+    one under way (1 Jan 2027)."""
 
     num_steps = len(SOLAR_FORECAST_W)
-    paused = (1,) * 4 + (0,) * 2 + (1,) * 4 + (0,) * (num_steps - 10)
+    paused = (int(not under_way),) * 4 + (0,) * 2 + (1,) * 4 + (0,) * (num_steps - 10)
     filled = (1,) * 10 + (0,) * (num_steps - 10)
     off = (0,) * num_steps
-    data = replace(_zone_input(), previous_space_on=paused, previous_tank_on=off)
+    data = replace(
+        _zone_input(),
+        previous_space_on=paused,
+        previous_tank_on=off,
+        space_on_current=under_way,
+        space_elapsed_hours=2.0 * under_way,
+        compressor_elapsed_hours=2.0 * under_way,
+    )
     optimizer = MPCOptimizer(
         THERMAL_MODEL, MPCConfig(), cop_model=COP_MODEL, building_model=BUILDING_MODEL
     )
@@ -2664,6 +2674,119 @@ def test_the_search_moves_heat_from_today_to_tomorrow():
     assert cost < optimizer._held_result(data, tank, long).objective_value
 
 
+def _search_day(**overrides):
+    """Two days of 12 h each, the optimizer for them and its tank, for a
+    search from a plan of one's own."""
+
+    num_steps = 96
+    data = _cold_day(
+        steps=num_steps,
+        outdoor_temperature_forecast=(12.0,) * num_steps,
+        zone_state=_zone_state(20.0, 20.5),
+        zone_target_temperature=(20.0,) * num_steps,
+        zone_minimum_temperature=(18.0,) * num_steps,
+        zone_maximum_temperature=(21.5,) * num_steps,
+        zone_local_day=tuple(int(k >= 48) for k in range(num_steps)),
+        **overrides,
+    )
+    optimizer = MPCOptimizer(
+        THERMAL_MODEL,
+        MPCConfig(),
+        cop_model=COP_MODEL,
+        building_model=TWO_NODE,
+        floor_circuit_model=HEATING,
+        space_cop_model=COP_MODEL,
+    )
+
+    return data, optimizer, optimizer._tank_setting(data)
+
+
+def _on(*spans, steps=96):
+    return tuple(int(any(a <= k < b for a, b in spans)) for k in range(steps))
+
+
+def _ticking(monkeypatch):
+    """A clock a second on at every look: the same moves on any machine."""
+
+    ticks = itertools.count()
+    monkeypatch.setattr(
+        optimizer_module, "time", SimpleNamespace(monotonic=lambda: float(next(ticks)))
+    )
+
+
+def test_the_search_moves_the_floor_and_its_hot_water_together(monkeypatch):
+    """Power turns cheap in the afternoon: the run and the hot water it hands
+    over to move there in one go, each alone dearer on the way."""
+
+    price = tuple(0.1 if k % 48 in range(24, 42) else 0.3 for k in range(96))
+    data, optimizer, tank = _search_day(import_price_eur_per_kwh=price)
+    early = (_on((2, 12), (70, 80)), _on((12, 17)), _on())
+    _ticking(monkeypatch)
+    plan, cost, _ = optimizer._search(data, tank, 120.0, early)
+
+    assert any(plan[1][:48])
+    block = plan[1].index(1)
+    assert block >= 24 and plan[0][block - 1]
+    assert cost < optimizer._held_result(data, tank, early).objective_value
+
+
+def test_the_search_finds_the_cheaper_of_two_valleys(monkeypatch):
+    """Power cheap in the morning and the afternoon, each a valley of its own
+    for the hot water, a dearer hour between: the search finds a plan as cheap
+    as the afternoon's, tomorrow's run starting later with it (1 Jan 2027: the
+    floor at 07:00 rather than 09:30)."""
+
+    price = tuple(
+        0.15 if k % 48 in (*range(6, 18), *range(28, 42)) else 0.3 for k in range(96)
+    )
+    data, optimizer, tank = _search_day(import_price_eur_per_kwh=price)
+    early = (_on((2, 12), (70, 80)), _on((12, 17)), _on())
+    afternoon = (_on((3, 31), (76, 80)), _on((31, 33)), _on())
+    _ticking(monkeypatch)
+    _, cost, _ = optimizer._search(data, tank, 160.0, early)
+
+    known = optimizer._held_result(data, tank, afternoon).objective_value
+    assert cost < known + PLAN_HOLD_EUR
+
+
+def test_the_search_starts_a_run_up_to_tomorrows_hot_water(monkeypatch):
+    """A plan heating long today and not at all tomorrow trades with the floor
+    up to tomorrow's hot water, where it has no run yet to lengthen."""
+
+    data, optimizer, tank = _search_day()
+    long = (_on((4, 36)), _on((75, 80)), _on())
+    _ticking(monkeypatch)
+    plan, _, _ = optimizer._search(data, tank, 400.0, long)
+
+    assert plan[1][75] and plan[0][74]
+    assert sum(plan[0][:48]) < 31
+
+
+def test_a_plan_presolve_calls_infeasible_is_solved_without_it(monkeypatch):
+    """HiGHS's presolve called a plan of the search infeasible that holds, and
+    the program's dearer one was kept (22 Dec 2026)."""
+
+    data, optimizer, tank = _search_day()
+    plan = (_on((4, 20), (60, 76)), _on(), _on())
+    expected = optimizer._held_result(data, tank, plan)
+    solve, tried = Highs.solve, []
+
+    def failing(self, model, **kwargs):
+        tried.append(self.highs_options["presolve"])
+        results = solve(self, model, **kwargs)
+
+        if tried[-1] != "off":
+            results.termination_condition = TerminationCondition.infeasible
+
+        return results
+
+    monkeypatch.setattr(Highs, "solve", failing)
+    result = optimizer._held_result(data, tank, plan)
+
+    assert tried == ["choose", "off"]
+    assert result.objective_value == pytest.approx(expected.objective_value, abs=1e-6)
+
+
 def test_a_plan_is_carried_on_without_the_program(monkeypatch):
     """Without the program the previous plan is priced, moved where that is
     cheaper and kept; a plan that misses the zone's band is the program's to
@@ -2721,6 +2844,36 @@ def test_a_plan_is_carried_on_without_the_program(monkeypatch):
 
         assert len(programs) == 1
         assert max(again.zone_below_band_k, again.tank_below_band_k) < 1e-3
+
+
+def test_a_plan_sound_on_the_searchs_prices_only_is_not_kept(monkeypatch):
+    """The search prices through the loops the program's runs leave open. A
+    plan, the previous one held to or not, that misses the band through its
+    own is not taken over the program's, and is searched from once more,
+    through those (replay, 1 Jan 2027: 65.5 EUR kept over 1.21)."""
+
+    optimizer = MPCOptimizer(THERMAL_MODEL, MPCConfig())
+    data = _make_input()
+    program, short, mended = (((k,), (0,), (0,)) for k in range(3))
+
+    def priced(eur, missed_k):
+        return replace(
+            optimizer.solve(data), objective_value=eur, zone_below_band_k=missed_k
+        )
+
+    sound = priced(1.21, 0.0)
+    results = {short: priced(65.5, 0.05), mended: priced(1.10, 0.0)}
+    found = {program: short, short: mended}
+    monkeypatch.setattr(optimizer, "_held_result", lambda *args: results[args[2]])
+    monkeypatch.setattr(
+        optimizer, "_search", lambda *args: (found[args[3]], 1.08, True)
+    )
+
+    assert optimizer._searched(data, None, 0.0, program, sound) == results[mended]
+
+    found[short] = short
+
+    assert optimizer._searched(data, None, 0.0, program, sound) == sound
 
 
 def test_a_run_too_long_is_shortened_before_the_time_goes_into_the_seeds(monkeypatch):

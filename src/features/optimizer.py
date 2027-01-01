@@ -144,6 +144,16 @@ INFEASIBLE = 1e12
 # further off (0.61 against 0.53 K at 6 h).
 FRONT_DIFFUSIVITY_L2_PER_H = 30.0
 
+# The steps by which the search moves today's hot water and the floor's run up
+# to it together (see paired in MPCOptimizer._search): the hot water every two
+# hours over the day with the run's length by an hour, then both finer around
+# the two cheapest - by less than the spacing, which steps from one valley into
+# the other. Every hour over the day gave the same plans on ten mornings (5 Dec
+# 2026 - 1 Jan 2027).
+PAIR_SPACING_STEPS = 8
+PAIR_LENGTH_STEPS = 4
+PAIR_FINE_STEPS = (2, 1)
+
 # How far a replan tries moving the zone's hand-over to the next tank block
 # (see MPCOptimizer._solve_with_zone), in steps: half an hour, earlier or
 # later. From six moments of two real days and three varied ones, the plan
@@ -160,8 +170,10 @@ HANDOVER_LEAD_HOURS = 6.0
 # the slack's weight, 94 EUR - until a move or two put it right, and a
 # program that had taken all the time left it unrepaired (real data, 16 Nov
 # 2026: 22 ct dearer). A share, not seconds: a slower host prices fewer plans
-# in them, and solves the program slower alike.
-SEARCH_RESERVE_SHARE = 1 / 6
+# in them, and solves the program slower alike. A third: most mornings the
+# program stops at its limit either way, and the search finds more in the time
+# (see paired in MPCOptimizer._search).
+SEARCH_RESERVE_SHARE = 1 / 3
 # How much dearer the previous plan may be than the best found and still
 # stay (EUR; see MPCOptimizer._search): plans this close are a tie within the
 # model's own uncertainty - the outdoor forecast alone moves a run's cost by
@@ -1165,24 +1177,43 @@ class MPCOptimizer:
         where that is cheaper; the search's alone without a result, None if it
         finds none either."""
 
-        searched, _, held = self._search(data, tank, deadline, planned, relaxed)
+        # The search prices every plan through the loops `planned` leaves open,
+        # not its own (see _search): a plan far from it met the band there and
+        # missed it held to its own. From the plan found once more then, through
+        # the loops that one leaves open (replay, 1 Jan 2027).
+        for _ in range(2):
+            searched, _, held = self._search(data, tank, deadline, planned, relaxed)
 
-        if result is None:
-            return searched and self._held_result(data, tank, searched)
+            if searched is None:
+                break
 
-        # Compared held to their own runs, each closing the rest's loops where
-        # its own heat brings the rooms to their setpoints (see
-        # _add_space_heating): the search's prices take the program's plan's.
-        if searched is None or searched == planned:
-            return result
+            # Compared held to their own runs, each closing the rest's loops
+            # where its own heat brings the rooms to their setpoints (see
+            # _add_space_heating). The previous plan held to on these costs too:
+            # on the search's prices alone, one that left the room 0.05 K under
+            # its band, 65.5 EUR, was held for 1.08 over the program's at 1.21
+            # (replay, 1 Jan 2027).
+            found = (
+                self._held_result(data, tank, searched)
+                if result is None or searched != planned
+                else None
+            )
+            allowance_eur = PLAN_HOLD_EUR if held else -MIP_ABSOLUTE_GAP_EUR
 
-        found = self._held_result(data, tank, searched)
+            if found is not None and (
+                result is None
+                or found.objective_value < result.objective_value + allowance_eur
+            ):
+                result = found
 
-        if found is not None and (
-            held
-            or found.objective_value < result.objective_value - MIP_ABSOLUTE_GAP_EUR
-        ):
-            return found
+            if (
+                found is None
+                or max(found.zone_below_band_k, found.tank_below_band_k)
+                <= ZONE_BOUND_MARGIN_K
+            ):
+                break
+
+            planned = searched
 
         return result
 
@@ -1397,6 +1428,8 @@ class MPCOptimizer:
         - each zone run's start and end moved a quarter or two, a run
           dropped; each tank block a quarter earlier, later, longer or
           shorter;
+        - today's hot water and the floor's run up to it moved together,
+          first of all (see paired);
         - each of today's tank blocks tried every half hour of the day,
           nearest first, the zone off there and through its old place or
           not, up to it or on from it or not - the tank first, last or in
@@ -1572,12 +1605,18 @@ class MPCOptimizer:
         def fills(plan):
             """The plan with a pause between two of the compressor's runs -
             floor or tank, any day - filled with the floor, each in turn: a
-            stop and start the floor's heat may buy back."""
+            stop and start the floor's heat may buy back. The run under way is
+            one of them, ended now where the plan has it off: a floor run
+            stopped at midnight and on again at 00:30, the start 25 ct dearer
+            than running on (replay, 1 Jan 2027)."""
 
             zone, heat_pump, booster = plan
             found = runs(
                 [z or h or b for z, h, b in zip(zone, heat_pump, booster, strict=True)]
             )
+
+            if data.space_on_current or data.boiler_on_current:
+                found.insert(0, (0, 0))
 
             for (_, end), (start, _) in zip(found, found[1:], strict=False):
                 yield (
@@ -1669,6 +1708,121 @@ class MPCOptimizer:
                 zone = list(plan[0])
 
             return plan
+
+        def paired(plan, until: float) -> tuple:
+            """The plan with today's hot water and the floor's run up to it
+            moved together: when the floor best starts follows from when the
+            hot water comes, and one moved without the other is dearer at
+            every step between (real data, 1 Jan 2027: floor 07:00 and hot
+            water 11:45, 2.7 ct dearer than 09:15 and 14:15). Coarse over the
+            whole day first, then finer around the two cheapest: that day had
+            a valley at either plan, half a cent apart. Tomorrow's first run
+            starts sooner or later with them: a shorter run today pays only
+            where tomorrow's makes up for it, 1 ct of the 2.7."""
+
+            zone, heat_pump, booster = plan
+            today = next((k for k in range(num_steps) if day[k] != day[0]), num_steps)
+            blocks = runs([h or b for h, b in zip(heat_pump, booster, strict=True)])
+            blocks = [run for run in blocks if run[0] < today]
+
+            if (
+                len(blocks) != 1
+                or blocks[0][1] > today
+                or (blocks[0][0] == 0 and data.boiler_on_current)
+                or data.zone_cooling
+                or not any(zone[:today])
+            ):
+                return plan
+
+            start, end = blocks[0]
+            last = today - (end - start)
+            # Tomorrow's first run; none there, none to start sooner.
+            later = runs((0,) * today + zone[today:])
+            first, stop = later[0] if later else (num_steps, num_steps)
+            most_sooner = first - today if first < stop else 0
+
+            def at(block: int, before: int, after: int, sooner: int) -> tuple:
+                """Hot water from step `block`, the floor on for `before`
+                steps up to it and `after` steps behind it, and tomorrow's
+                first run `sooner` steps earlier."""
+
+                tomorrow = (0,) * (first - sooner) + (1,) * (stop - first + sooner)
+                bare = (tomorrow + zone[stop:], heat_pump, booster)
+                floor, *tank_on = placed(bare, start, end, block)
+                done = block + end - start
+                return repaired(
+                    (
+                        floor[: block - before]
+                        + (1,) * before
+                        + floor[block:done]
+                        + (1,) * after
+                        + floor[done + after :],
+                        *tank_on,
+                    )
+                )
+
+            def downhill(shape, moves):
+                """`shape` moved as long as one of `moves` makes it cheaper."""
+
+                improved = True
+
+                while improved and time.monotonic() < until:
+                    improved = False
+
+                    for move in moves:
+                        block, before, after, sooner = map(
+                            sum, zip(shape, move, strict=True)
+                        )
+                        block = min(max(block, 0), last)
+                        moved = (
+                            block,
+                            min(max(before, 0), block),
+                            min(max(after, 0), last - block),
+                            min(max(sooner, first - stop), most_sooner),
+                        )
+
+                        if price(at(*moved)) < price(at(*shape)) - 1e-9:
+                            shape, improved = moved, True
+                            break
+
+                return shape
+
+            before = sum(zone[:today])
+            shapes = []
+
+            for block in range(
+                start % PAIR_SPACING_STEPS, last + 1, PAIR_SPACING_STEPS
+            ):
+                if time.monotonic() < until:
+                    step = PAIR_LENGTH_STEPS
+                    shape = (block, min(before, block), min(1, last - block), 0)
+                    shapes.append(downhill(shape, ((0, -step, 0, 0), (0, step, 0, 0))))
+
+            found = [plan]
+
+            for shape in sorted(shapes, key=lambda shape: price(at(*shape)))[:2]:
+                for step in PAIR_FINE_STEPS:
+                    shape = downhill(
+                        shape,
+                        (
+                            (step, 0, 0, 0),
+                            (-step, 0, 0, 0),
+                            (step, step, 0, 0),
+                            (-step, -step, 0, 0),
+                            (0, step, 0, 0),
+                            (0, -step, 0, 0),
+                            (0, 0, 0, step),
+                            (0, 0, 0, -step),
+                            (0, -step, 0, step),
+                            (0, step, 0, -step),
+                            (0, 0, 1, 0),
+                            (0, 0, -1, 0),
+                        ),
+                    )
+
+                found.append(at(*shape))
+
+            return min(found, key=price)
 
         def placed(plan, start, end, at) -> tuple:
             """The plan with its tank block start:end moved to begin at `at`,
@@ -1830,6 +1984,14 @@ class MPCOptimizer:
             found = runs(zone)
             today = [run for run in found if day[run[0]] == day[0]]
             later = [run for run in found if day[run[0]] != day[0]]
+            # And the floor up to tomorrow's hot water where the plan has none
+            # there yet, as a run of no length: a plan heating on today until
+            # 21:30 had nothing to trade with, 12 ct dearer (5 Dec 2026).
+            later += [
+                (start, start)
+                for start, _ in runs(busy)
+                if day[start] != day[0] and not zone[start - 1]
+            ]
 
             for steps in (4, 2, 1):
                 for run in today:
@@ -1902,7 +2064,10 @@ class MPCOptimizer:
         # morning - the Home Assistant host, three times slower, was through
         # the seeds only as its time was up: no plan moved at all (18 Dec 2026).
         at_hand = descended(
-            min((repaired(planned), previous), key=price),
+            paired(
+                min((repaired(planned), previous), key=price),
+                time.monotonic() + (deadline - time.monotonic()) / 2,
+            ),
             deadline,
             (fills, reshaped, traded),
         )
@@ -1969,11 +2134,19 @@ class MPCOptimizer:
         # Every decision held, this takes the time of one relaxation, not the
         # time the search left: held to that, a busy host fell back to the
         # program's plan, 18 ct dearer (replay, 17 Nov 2026).
-        solver = self._solver()
-        solver.config.time_limit = self.config.solve_time_limit_s
-        results = solver.solve(model)
+        # HiGHS's presolve can call a plan infeasible that holds, by the last
+        # digits of a bound: without it once more before the plan is dropped
+        # (real data, 22 Dec 2026: the search's plan at 1.709 EUR lost to the
+        # program's at 1.772).
+        for presolve in ("choose", "off"):
+            solver = self._solver()
+            solver.highs_options["presolve"] = presolve
+            solver.config.time_limit = self.config.solve_time_limit_s
+            results = solver.solve(model)
 
-        if results.termination_condition != TerminationCondition.optimal:
+            if results.termination_condition == TerminationCondition.optimal:
+                break
+        else:
             logger.warning("A plan held to its runs did not solve")
             return None
 
