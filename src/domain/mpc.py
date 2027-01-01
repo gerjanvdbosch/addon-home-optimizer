@@ -306,6 +306,11 @@ class MPCInput:
     # MPCOptimizer.solve). Empty starts the solve cold.
     previous_tank_on: tuple[int, ...] = ()
     previous_space_on: tuple[int, ...] = ()
+    # How long ago a plan started the tank or the zone without the heat pump
+    # having taken it up yet (hours), None for no such start: it counts as
+    # made, so putting it off costs another (see MPCOptimizer._build_model).
+    tank_given_hours: float | None = None
+    space_given_hours: float | None = None
     # The cold mains water a draw lets in (deg C; see
     # physics.mains_water_temperature_c): what taps can cool the tank to at
     # most. None leaves the tap forecast as it is.

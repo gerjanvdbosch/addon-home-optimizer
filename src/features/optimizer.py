@@ -302,6 +302,9 @@ class TankSetting(TankDynamics):
     # (weight, surplus W per step) per solar scenario.
     scenarios: list[tuple[float, np.ndarray]]
     weight_switching: float
+    # Whether the first step's run was given already (see
+    # MPCInput.tank_given_hours): off there, it costs another start.
+    given: bool
     # Short of a target: EUR per K^2 per hour within band_k of it, then
     # weight_slack EUR per K (see MPCConfig.weight_tank_target_eur_per_k2h).
     weight_target: float
@@ -417,7 +420,8 @@ def grid_w(tank: TankSetting, k: int, power_w, heat_pump_w, booster_w):
 
 def step_cost(tank: TankSetting, k: int, tank_c, heat_pump_w, booster_w, start):
     """What step k costs (EUR) for this heat: the grid power at the import
-    price, the own sun at the export it forgoes, and a start."""
+    price, the own sun at the export it forgoes, and a start - one given
+    for the first step but put off too."""
 
     power_w = draw_w(tank, k, tank_c, heat_pump_w, booster_w, start)
     hours_kwh = tank.dt_hours[k] / 1000.0
@@ -428,7 +432,8 @@ def step_cost(tank: TankSetting, k: int, tank_c, heat_pump_w, booster_w, start):
         * grid_w(tank, k, power_w, heat_pump_w, booster_w)
         * hours_kwh
         + export * np.maximum(power_w, 0.0) * hours_kwh
-        + tank.weight_switching * start
+        + tank.weight_switching
+        * (start + (k == 0 and tank.given) * (np.asarray(heat_pump_w) <= 0.0))
     )
 
 
@@ -635,9 +640,8 @@ def plan_tank(
         everywhere = np.ones_like(tank_c, dtype=bool)
         kinds = {}
 
-        def step_to(ok, heat_pump, booster, start, next_c, heats=True):
-            """A full step: where it lands between the next grid's points -
-            and nothing drawn where nothing heats."""
+        def step_to(ok, heat_pump, booster, start, next_c):
+            """A full step: where it lands between the next grid's points."""
 
             kind = {
                 "ok": ok & (next_c <= ceiling),
@@ -645,9 +649,7 @@ def plan_tank(
                 "booster": booster,
                 "start": start,
                 "next": next_c,
-                "energy": step_cost(tank, k, tank_c, heat_pump, booster, start)
-                if heats
-                else 0.0,
+                "energy": step_cost(tank, k, tank_c, heat_pump, booster, start),
             }
 
             if not last:
@@ -709,7 +711,7 @@ def plan_tank(
                 "energy": energy,
             }
 
-        kinds["coast"] = step_to(everywhere, 0.0, 0.0, 0, coast, heats=False)
+        kinds["coast"] = step_to(everywhere, 0.0, 0.0, 0, coast)
 
         for start in (0, 1):
             # A block's first step: the compressor starting, with its ramp, or
@@ -2066,18 +2068,20 @@ class MPCOptimizer:
         run started by hand at the thermostat, which no plan stops, was
         planned over to hot water 9 minutes in, and every replan after it
         planned hot water for the quarter under way while the floor ran on
-        (real data, 1 Nov 2026)."""
+        (real data, 1 Nov 2026). A start given but not taken up yet holds it
+        likewise, from when it was given (see MPCInput.space_given_hours)."""
 
         held = [0] * tank.num_steps
+        since_h = (
+            data.space_elapsed_hours
+            if data.space_on_current and data.space_elapsed_hours > 0.0
+            else data.space_given_hours
+        )
 
-        if (
-            self._zone_planned(data)
-            and data.space_on_current
-            and data.space_elapsed_hours > 0.0
-        ):
+        if self._zone_planned(data) and since_h is not None:
             minimum_h = self.config.zone_min_runtime_steps * self.config.step_hours
 
-            for k in tank.steps_within(minimum_h - data.space_elapsed_hours):
+            for k in tank.steps_within(minimum_h - since_h):
                 held[k] = 1
 
         return tuple(held)
@@ -2664,6 +2668,7 @@ class MPCOptimizer:
             export_price=tuple(export_price),
             scenarios=solar_scenarios,
             weight_switching=self.config.weight_switching,
+            given=data.tank_given_hours is not None,
             weight_target=self.config.weight_tank_target_eur_per_k2h,
             band_k=self.config.tank_target_band_k,
             weight_slack=self.config.weight_temperature_slack,
@@ -3149,8 +3154,11 @@ class MPCOptimizer:
         # only put the start off. Left out, each solve in the start's quarter
         # hour put it off to the next, near ties, the status off and on again
         # every quarter hour - the start 50 minutes late (27 Nov 2026, 05:15).
-        # Its starting cost stays: the start has not happened yet.
-        given = int(
+        # Its starting cost stays: the start has not happened yet. Wider than
+        # an open start (see MPCInput.space_given_hours): where the heat pump
+        # stopped ahead of the plan - 20 times in 50 days - none is open, but
+        # the plan is still on, and off a quarter hour it would flip alike.
+        planned_on = int(
             bool(data.previous_space_on[:1] and data.previous_space_on[0])
             or (
                 not data.zone_cooling
@@ -3160,7 +3168,7 @@ class MPCOptimizer:
         now_on = {
             heating: int(data.boiler_on_current),
             running: max(
-                given,
+                planned_on,
                 int(data.space_on_current)
                 if data.zone_cooling
                 else initial_compressor_on,
@@ -3751,6 +3759,17 @@ class MPCOptimizer:
         # after tomorrow's targets is planned once it comes within the horizon;
         # surplus sun is not stored for demand beyond it.
         import_price, export_price = self.prices(data)
+        # A start given for now but not taken up yet counts as made: put off,
+        # it costs another. Free to put off, any later hour a cent cheaper
+        # took it back: the zone went on and off three times in two hours (1
+        # Jan 2027). Given on the zone, the tank may take the compressor over
+        # (see _zone_held).
+        put_off = 0
+        if data.tank_given_hours is not None:
+            put_off = 1 - model.boiler_on[0]
+        elif data.space_given_hours is not None:
+            put_off = 1 - compressor(model, 0)
+
         model.objective = pyo.Objective(
             expr=self._build_objective(
                 model,
@@ -3758,7 +3777,8 @@ class MPCOptimizer:
                 [weight for weight, _ in solar_scenarios],
                 import_price,
                 export_price,
-            ),
+            )
+            + self.config.weight_switching * put_off,
             sense=pyo.minimize,
         )
 

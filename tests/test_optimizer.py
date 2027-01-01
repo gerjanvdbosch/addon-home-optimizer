@@ -1439,6 +1439,38 @@ def test_a_given_start_is_never_put_off_a_single_quarter(pause, holds):
     assert (status == TerminationCondition.optimal) == holds, status
 
 
+@pytest.mark.parametrize("given_hours", [None, 0.1, 2.0])
+@pytest.mark.parametrize("serves", ["tank", "zone"])
+def test_a_given_start_is_not_put_off_for_a_cheaper_hour(serves, given_hours):
+    """A start given but not taken up by the heat pump yet counts as made: an
+    hour somewhat cheaper later on, which a start still to be given waits
+    for, does not take it back (1 Jan 2027: the zone on and off three times in
+    two hours)."""
+
+    num_steps = len(SOLAR_FORECAST_W)
+    field = "space_given_hours" if serves == "zone" else "tank_given_hours"
+    wanted = [10.0] * num_steps
+    wanted[-1] = 45.0 if serves == "tank" else 19.7
+    data = replace(
+        _make_input(target_temperature_top=tuple(wanted))
+        if serves == "tank"
+        else _zone_input(zone_target_temperature=tuple(wanted)),
+        solar_forecast_w=[0.0] * num_steps,
+        import_price_eur_per_kwh=(0.24,) * 4 + (0.22,) * (num_steps - 4),
+        idle_elapsed_hours=5.0,
+        **{field: given_hours},
+    )
+    result = MPCOptimizer(
+        replace(THERMAL_MODEL, q_in_ramp_seconds=900.0),
+        MPCConfig(),
+        cop_model=COP_MODEL,
+        building_model=BUILDING_MODEL if serves == "zone" else None,
+    ).solve(data)
+    on = result.schedule if serves == "tank" else result.space_schedule
+
+    assert on[0] == (given_hours is not None)
+
+
 def test_a_pause_is_filled_where_cheaper_with_no_time_left():
     """A plan with a floor run off for half an hour and on again - what a
     solve stopped at its time limit can hand on (27 Nov 2026) - comes out of

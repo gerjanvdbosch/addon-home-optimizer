@@ -169,6 +169,9 @@ class Optimization:
         def solar(points: list[SeriesPoint]) -> tuple[float, ...]:
             return tuple(self.state_manager.align_predictions(points, forecast_times))
 
+        def hours_since(time: datetime | None) -> float | None:
+            return None if time is None else (now - time).total_seconds() / 3600.0
+
         predictions = state.predictions
         solar_forecast = list(solar(predictions.solar))
         # Within the horizon Solcast normally has every step, so a gap means
@@ -417,6 +420,15 @@ class Optimization:
             else ()
         )
 
+        boiler_schedule = state.schedule.heat_pump.boiler
+        tank_given = self.open_start(
+            boiler_schedule.given,
+            SeriesPoint(time=first, value=1) in boiler_schedule.on,
+            *heat_pump_changes,
+            dhw_state,
+        )
+        zone_given = None
+
         data = MPCInput(
             solar_forecast_w=solar_forecast,
             hot_water_c=hot_water_c,
@@ -466,6 +478,7 @@ class Optimization:
                     state.schedule.building.on, forecast_times
                 )
             ),
+            tank_given_hours=hours_since(tank_given),
             import_price_eur_per_kwh=import_price,
             export_price_eur_per_kwh=self._at_most_import(export_price, import_price),
         )
@@ -518,6 +531,12 @@ class Optimization:
             # in Nov), and the run went on an hour past the plan's first stop.
             if running and state.schedule.building.stopped is not None:
                 running = False
+            zone_given = self.open_start(
+                state.schedule.building.given,
+                SeriesPoint(time=first, value=1) in state.schedule.building.on,
+                *heat_pump_changes,
+                mode,
+            )
             planned = dataclasses.replace(
                 data,
                 **inputs,
@@ -535,6 +554,9 @@ class Optimization:
                     )
                     if running
                     else None
+                ),
+                space_given_hours=(
+                    hours_since(zone_given) if not boiler_on_current else None
                 ),
             )
 
@@ -644,6 +666,11 @@ class Optimization:
 
         if stopped != state.schedule.building.stopped:
             self.state_manager.update_zone_stopped(stopped)
+
+        self.state_manager.update_given(
+            self.start_given(tank_given, result.schedule, boiler_on_current, now),
+            self.start_given(zone_given, result.space_schedule, serving, now),
+        )
 
         logger.info(
             "Optimization completed: schedule=%s objective=%.3f",
@@ -2705,6 +2732,44 @@ class Optimization:
             return None
 
         return stopped or now
+
+    @staticmethod
+    def open_start(
+        given: datetime | None,
+        planned_on: bool,
+        heat_pump_state: list[SeriesPoint],
+        compressor_frequency: list[SeriesPoint],
+        mode_state: str,
+    ) -> datetime | None:
+        """The start given (see start_given) as far as it still stands: the run
+        it began is still on now in the plan that gave it (planned_on), and the
+        compressor has not served it since. Each solve moves that run on, so it
+        ends by itself only where none came for as long as the run was to last
+        - the add-on down - and a run made and done meanwhile is no start
+        still to come. Without a frequency the state is all there is, as in
+        zone_running."""
+
+        if given is None or not planned_on:
+            return None
+
+        taken_up = any(
+            point.time >= given
+            and Optimization.value_at(heat_pump_state, point.time, None) == mode_state
+            and Optimization.value_at(compressor_frequency, point.time, 1.0) > 0.0
+            for point in (*heat_pump_state, *compressor_frequency)
+        )
+
+        return None if taken_up else given
+
+    @staticmethod
+    def start_given(
+        given: datetime | None, schedule: Sequence[int], serving: bool, now: datetime
+    ) -> datetime | None:
+        """When the plan gave a start the heat pump has not taken up yet (see
+        MPCInput.space_given_hours): from the first plan on now, until the
+        heat pump is serving it or a plan is off now."""
+
+        return (given or now) if any(schedule[:1]) and not serving else None
 
     @staticmethod
     def running_since(changes: list[SeriesPoint], mode_state: str) -> datetime | None:

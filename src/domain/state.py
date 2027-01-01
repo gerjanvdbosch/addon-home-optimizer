@@ -164,6 +164,9 @@ class BoilerSchedule(BaseModel):
     # Whether the plan heats the tank (1/0): the next plan starts from it (see
     # MPCInput.previous_tank_on).
     on: list[SeriesPoint[int]] = Field(default_factory=list)
+    # When the plan started the tank, until the heat pump takes that start up
+    # or a plan drops it (see Optimization.start_given).
+    given: datetime | None = None
 
 
 class HeatPumpSchedule(BaseModel):
@@ -201,6 +204,8 @@ class BuildingSchedule(BaseModel):
     # counts as ended (see Optimization.run). None once the compressor no
     # longer serves the zone, or a plan goes on with it.
     stopped: datetime | None = None
+    # As BoilerSchedule.given, of the zone.
+    given: datetime | None = None
 
 
 class Plan(BaseModel):

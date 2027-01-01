@@ -998,6 +998,50 @@ def test_a_stopped_run_stays_stopped_until_a_plan_takes_it_up_again():
     assert Optimization.zone_stopped(START, False, False, later) is None
 
 
+def test_a_start_is_given_until_the_heat_pump_takes_it_up():
+    """From the first plan on now, kept by the plans after it, until the heat
+    pump serves it or a plan is off now."""
+
+    later = START + timedelta(minutes=5)
+
+    assert Optimization.start_given(None, (1, 1), False, START) == START
+    assert Optimization.start_given(START, (1, 0), False, later) == START
+    assert Optimization.start_given(START, (1, 1), True, later) is None
+    assert Optimization.start_given(START, (0, 1), False, later) is None
+    assert Optimization.start_given(START, (), False, later) is None
+
+
+def test_a_given_start_stands_until_its_run_is_over_or_was_made():
+    """While the add-on was down the planned run may have passed, or the heat
+    pump may have made it: neither is a start still to come. Another mode's
+    run, or the mode at rest, does not take it up."""
+
+    def points(*values):
+        return [
+            SeriesPoint(time=START + timedelta(minutes=m), value=v) for m, v in values
+        ]
+
+    heating, idle = points((-60, "Verwarmen")), points((-60, 0.0))
+    ran = points((-60, 0.0), (10, 30.0), (70, 0.0))
+    other = points((-60, "Verwarmen"), (5, "SWW"), (75, "Verwarmen"))
+
+    for planned_on, state, frequency, stands in (
+        (True, heating, idle, True),
+        (False, heating, idle, False),
+        (True, heating, ran, False),
+        (True, other, ran, True),
+        (True, heating, [], True),
+        (True, points((-60, "Uit"), (5, "Verwarmen")), [], False),
+    ):
+        given = Optimization.open_start(
+            START, planned_on, state, frequency, "Verwarmen"
+        )
+
+        assert given == (START if stands else None)
+
+    assert Optimization.open_start(None, True, heating, idle, "Verwarmen") is None
+
+
 def test_a_defrost_does_not_end_a_floor_run():
     """The compressor stops in a defrost and comes up again in the same run
     (7 Nov 2026: 0 Hz 16 minutes into a run); a stop outside one ends it."""

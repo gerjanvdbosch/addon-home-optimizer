@@ -467,6 +467,12 @@ class StateManager:
         state.saved_month = month
         self.state_repository.save(state)
 
+    def update_given(self, tank: datetime | None, zone: datetime | None) -> None:
+        state = self.load()
+        state.schedule.heat_pump.boiler.given = tank
+        state.schedule.building.given = zone
+        self.state_repository.save(state)
+
     def update_zone_stopped(self, stopped: datetime | None) -> None:
         state = self.load()
         state.schedule.building.stopped = stopped
