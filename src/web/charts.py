@@ -1,5 +1,8 @@
+import math
 from datetime import datetime, timedelta, timezone
+from statistics import mean
 
+import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
@@ -10,7 +13,15 @@ from domain.state import (
     SeriesPoint,
     State,
 )
-from domain.time import local_day_start, to_local_time
+from domain.time import local_day_start, on_steps, to_local_time
+
+BACKGROUND = "#2b2b2b"
+
+
+def panel_legend(row: int) -> str:
+    """The legend beside the panel's own title, as plotly numbers them."""
+
+    return "legend" if row == 1 else f"legend{row}"
 
 
 def add_series(
@@ -26,6 +37,7 @@ def add_series(
     row: int | None = None,
     col: int | None = None,
     connectgaps: bool = True,
+    hoverinfo: str | list[str] | None = None,
 ) -> None:
     if line is None:
         line = dict(width=2)
@@ -37,11 +49,23 @@ def add_series(
             mode="lines",
             name=name,
             line=line,
+            legend=panel_legend(row),
             legendgroup=legendgroup,
             showlegend=showlegend,
             visible=visible,
             connectgaps=connectgaps,
-            hovertemplate=f"%{{y:.{decimal}f}} {unit}<extra>%{{fullData.name}}</extra>",
+            hoverinfo=hoverinfo,
+            # Per point: plotly leaves hoverinfo aside where there is a template.
+            hovertext=(
+                [f"{p.value:.{decimal}f} {unit}" for p in points]
+                if isinstance(hoverinfo, list)
+                else None
+            ),
+            hovertemplate=(
+                None
+                if hoverinfo
+                else f"%{{y:.{decimal}f}} {unit}<extra>%{{fullData.name}}</extra>"
+            ),
         ),
         row=row,
         col=col,
@@ -61,6 +85,23 @@ def broken_between_runs(points: list, step: timedelta) -> list:
         broken.append(point)
 
     return broken
+
+
+def above(points: list[SeriesPoint], level: float) -> list[SeriesPoint]:
+    """The stepped line's stretches above a level, to draw over it: a gap (NaN)
+    after every point that is not. Those points stay, unseen: pointed at, the
+    tooltip otherwise took the nearest one above."""
+
+    stretches = []
+
+    for point in points:
+        stretches.append(point)
+
+        if point.value <= level:
+            after = point.time + timedelta(seconds=1)
+            stretches.append(SeriesPoint(time=after, value=float("nan")))
+
+    return stretches
 
 
 def on_clock(points: list) -> list:
@@ -158,6 +199,21 @@ def read_at(points: list[SeriesPoint], updated: datetime) -> list[SeriesPoint]:
     ]
 
 
+def in_quarters(half_hours: list[SeriesPoint]) -> list[SeriesPoint]:
+    """Solcast's half hours on the plan's quarters, as the plan takes them."""
+
+    if not half_hours:
+        return []
+
+    times = pd.DatetimeIndex([p.time for p in half_hours])
+    quarters = on_steps(
+        pd.Series([p.value for p in half_hours], index=times),
+        timedelta(hours=MPCConfig().step_hours),
+    )
+
+    return [SeriesPoint(time=time, value=value) for time, value in quarters.items()]
+
+
 def ended(points: list[SeriesPoint], updated: datetime) -> list[SeriesPoint]:
     """Only the quarters that had ended at the update. The running quarter's
     mean covers only its first minutes, and a power sensor that has not
@@ -170,22 +226,22 @@ def ended(points: list[SeriesPoint], updated: datetime) -> list[SeriesPoint]:
     return [p for p in points if p.time + quarter <= updated]
 
 
-# Under the panels: the time axis' labels, then the legend.
-LEGEND_OFFSET_PX = 56
-LEGEND_MARGIN_PX = 126
-
-
 def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
-    # Each panel's height in pixels, and the gap between them.
+    # Each panel's height in pixels, and the gap between them, which holds the
+    # title and the legend of the one below. The margin holds the first one's.
     panels_px = [160, 120, 120, 120]
-    gap_px = 34
+    gap_px = 37
+    margin = dict(l=50, r=20, t=80, b=50, autoexpand=False)
     plot_px = sum(panels_px) + gap_px * (len(panels_px) - 1)
     fig = make_subplots(
         rows=len(panels_px),
         cols=1,
         shared_xaxes=True,
         vertical_spacing=gap_px / plot_px,
-        subplot_titles=("Power", "Price", "Zone", "Boiler"),
+        subplot_titles=[
+            f"<b>{title}</b>"
+            for title in ("Power (W)", "Price (€/kWh)", "Zone (°C)", "Boiler (°C)")
+        ],
         row_heights=panels_px,
     )
 
@@ -196,11 +252,61 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
     window_start = local_day_start(now)
     window_end = local_day_start(now, days=2)
 
+    quarter = timedelta(hours=MPCConfig().step_hours)
+
+    def planned(on: list[SeriesPoint]) -> list[tuple]:
+        """The plan's runs from the update on, consecutive quarters as one."""
+
+        changes = [p for i, p in enumerate(on) if i == 0 or p.value != on[i - 1].value]
+
+        return [
+            (max(start, state.updated), end)
+            for start, end, value in spans(
+                changes, on[-1].time + quarter if on else now
+            )
+            if value and end > state.updated
+        ]
+
+    tank_runs = planned(state.schedule.heat_pump.boiler.on)
+    zone_runs = planned(state.schedule.building.on)
+    # Uncertain, so dashed: the prices from where they are forecast, the rest from
+    # the day after the next compressor cycle on (the tank's and the zone's runs in
+    # it on end), as every replan moves it.
+    cycle_end = None
+
+    for start, end in sorted(tank_runs + zone_runs):
+        if cycle_end is None or start <= cycle_end:
+            cycle_end = max(end, cycle_end or end)
+
+    day_after = local_day_start(cycle_end, days=1) if cycle_end else window_end
+    uncertain = {2: state.prices.forecast_from or window_end}
+
     def in_window(points: list) -> list:
         return on_clock([p for p in points if window_start <= p.time < window_end])
 
-    def series(name: str, points: list, **kwargs) -> None:
-        add_series(fig, name, in_window(points), **kwargs)
+    def series(name: str, points: list, line: dict, row: int, **kwargs) -> None:
+        points = in_window(points)
+        # By panel: more than one has a "Temp".
+        kwargs = {"legendgroup": f"{name} {row}", **kwargs}
+        add_series(fig, name, points, line=line, row=row, **kwargs)
+        since = uncertain.get(row, day_after)
+        later = [p for p in points if p.time >= since]
+
+        # Dotted already: a wanted temperature, which is certain, or Solcast's.
+        if not later or "dash" in line:
+            return
+
+        # Gaps in the line rather than a second, dashed one: pointed at near
+        # where the two join, each gave its own value.
+        add_series(
+            fig,
+            name,
+            later,
+            line=line
+            | dict(color=BACKGROUND, width=line["width"] + 1, dash="4px,10px"),
+            row=row,
+            **kwargs | {"showlegend": False, "hoverinfo": "skip"},
+        )
 
     def band(
         lower: list,
@@ -232,8 +338,8 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
             )
 
     band(
-        state.forecast.solcast.p10,
-        state.forecast.solcast.p90,
+        in_quarters(state.forecast.solcast.p10),
+        in_quarters(state.forecast.solcast.p90),
         fillcolor="rgba(255, 161, 90, 0.08)",
         legendgroup="solar",
         row=1,
@@ -241,7 +347,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
 
     series(
         "Solcast",
-        state.forecast.solcast.p50,
+        in_quarters(state.forecast.solcast.p50),
         line=dict(
             width=1, color="rgba(255, 161, 90, 0.45)", dash="dot", shape="spline"
         ),
@@ -284,32 +390,46 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
         line=dict(width=2, color="#AB63FA", shape="hv"),
     )
 
-    # Stepped: a price holds over its quarter hour. Faded where it is not
-    # published yet but forecast, from the last one published on so the lines
-    # join: dashes are lost in steps this short.
-    forecast_from = state.prices.forecast_from or window_end
-    for name, points, color, width, visible in (
-        ("Import price", state.prices.import_, "239, 85, 59", 1.5, None),
-        ("Export price", state.prices.export, "0, 204, 150", 1, "legendonly"),
-    ):
-        published = [p for p in points if p.time < forecast_from]
+    # Red where it is dearer than the two days' mean, dotted, to the cent. A fixed
+    # tariff never is.
+    # Not muted: that reads as a price not known yet.
+    drawn = in_window(state.prices.import_)
+    varies = len({p.value for p in drawn}) > 1
+    average = round(mean(p.value for p in drawn), 2) if varies else math.inf
+    # The tooltip reads each quarter off the line in its own colour.
+    cheap = ["none" if p.value > average else "text+name" for p in drawn]
 
-        for label, part, opacity in (
-            (name, published, 1),
-            (f"{name} (forecast)", published[-1:] + points[len(published) :], 0.4),
-        ):
-            series(
-                label,
-                part,
-                row=2,
-                col=1,
-                line=dict(width=width, color=f"rgba({color}, {opacity})", shape="hv"),
-                legendgroup=name,
-                showlegend=part is published,
-                visible=visible,
-                unit="€/kWh",
-                decimal=3,
-            )
+    def price(name: str, points: list, color: str, width: float, **kwargs) -> None:
+        # Stepped: a price holds over its quarter hour.
+        line = dict(width=width, color=color, shape="hv")
+        series(name, points, line, row=2, col=1, unit="€/kWh", decimal=3, **kwargs)
+
+    price("Import", drawn, "#00CC96", 1.5, hoverinfo=cheap)
+
+    if varies:
+        series(
+            "Average",
+            [SeriesPoint(time=p.time, value=average) for p in (drawn[0], drawn[-1])],
+            line=dict(width=1, color="rgba(255, 255, 255, 0.3)", dash="dot"),
+            legendgroup="Import 2",
+            showlegend=False,
+            hoverinfo="skip",
+            row=2,
+            col=1,
+        )
+        dear = above(drawn, average)
+        price(
+            "Import",
+            dear,
+            "#EF553B",
+            1.5,
+            connectgaps=False,
+            showlegend=False,
+            hoverinfo=["text+name" if p.value > average else "none" for p in dear],
+        )
+
+    # After both of Import's lines: the tooltip lists them as drawn.
+    price("Export", state.prices.export, "#8C9BAB", 1, visible="legendonly")
 
     # The comfort band the plan keeps the thermostat's room in, a shade off
     # the background: hard at its edges, the wanted temperature dotted in the
@@ -340,11 +460,11 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
     )
 
     series(
-        "Zone target",
+        "Target",
         state.schedule.building.target_temperature,
         row=3,
         col=1,
-        line=dict(width=1, color="rgba(254, 203, 82, 0.5)", dash="dash"),
+        line=dict(width=1, color="rgba(254, 203, 82, 0.5)", dash="dot"),
         legendgroup="zone",
         unit="°C",
         decimal=1,
@@ -353,7 +473,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
     # The thermostat's room, which comfort is set in and the plan is judged
     # on: measured, then where the plan takes it (see zone_observation).
     series(
-        "Zone temp",
+        "Temp",
         joined(
             state.measurements.building.zone_temperature,
             state.schedule.building.temperatures,
@@ -412,7 +532,7 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
     )
 
     # The tank as the optimizer plans from it (see BoilerMeasurement.
-    # temperature), then as planned: one "Boiler temp" line. The two
+    # temperature), then as planned: one "Temp" line. The two
     # sensors are drawn beside it, measured and then as planned: their
     # stratification is what the mixed temperature is read from.
     boiler = state.measurements.heat_pump.boiler
@@ -420,11 +540,11 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
 
     for name, points, plan in (
         (
-            "Boiler bottom",
+            "Bottom",
             boiler.bottom_temperature,
             planned_boiler.bottom_temperatures,
         ),
-        ("Boiler top", boiler.top_temperature, planned_boiler.top_temperatures),
+        ("Top", boiler.top_temperature, planned_boiler.top_temperatures),
     ):
         series(
             name,
@@ -439,17 +559,17 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
         )
 
     series(
-        "Boiler target",
+        "Target",
         state.schedule.heat_pump.boiler.target_temperature,
         row=4,
         col=1,
-        line=dict(width=1, color="rgba(25, 211, 243, 0.5)", shape="hv", dash="dash"),
+        line=dict(width=1, color="rgba(25, 211, 243, 0.5)", shape="hv", dash="dot"),
         unit="°C",
         decimal=1,
     )
 
     series(
-        "Boiler temp",
+        "Temp",
         joined(
             read_at(boiler.temperature, state.updated),
             state.schedule.heat_pump.boiler.temperatures,
@@ -470,7 +590,6 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
     # say, is none of these. A defrost on top of the run it interrupts: it
     # takes its heat from that run's water.
     states = states or HeatPumpStates()
-    quarter = timedelta(hours=MPCConfig().step_hours)
     mode = state.measurements.heat_pump.mode
     cooling = bool(mode) and str(mode[-1].value).startswith(states.cooling)
     dhw = ("DHW", "#19D3F3")
@@ -497,25 +616,13 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
                 line_width=0,
                 layer="below",
                 name=name,
+                legend=panel_legend(row),
                 legendgroup=name,
                 showlegend=name not in shown,
                 row=row,
                 col=1,
             )
             shown.add(name)
-
-    def planned(on: list[SeriesPoint]) -> list[tuple]:
-        """The plan's runs from the update on, consecutive quarters as one."""
-
-        changes = [p for i, p in enumerate(on) if i == 0 or p.value != on[i - 1].value]
-
-        return [
-            (max(start, state.updated), end)
-            for start, end, value in spans(
-                changes, on[-1].time + quarter if on else now
-            )
-            if value and end > state.updated
-        ]
 
     measured_states = spans(state.measurements.heat_pump.state_changes, state.updated)
 
@@ -529,12 +636,8 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
             row=rows[value],
         )
 
-    shade(planned(state.schedule.heat_pump.boiler.on), *dhw, row=4)
-    shade(
-        planned(state.schedule.building.on),
-        *zone[states.cooling if cooling else states.heating],
-        row=3,
-    )
+    shade(tank_runs, *dhw, row=4)
+    shade(zone_runs, *zone[states.cooling if cooling else states.heating], row=3)
 
     for start, end, on in spans(state.measurements.heat_pump.defrost, state.updated):
         serving = [v for s, e, v in measured_states if s <= start < e]
@@ -553,24 +656,17 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
             xanchor="left",
             y=1.0,
             yanchor="top",
-            pad=dict(l=14, t=20),
+            pad=dict(l=14, t=14),
             font=dict(
                 size=22,
                 color="#eeeeee",
             ),
         ),
         template="plotly_dark",
-        paper_bgcolor="#2b2b2b",
-        plot_bgcolor="#2b2b2b",
-        # Room below for the time axis and two rows of legend, so the
-        # panels keep their pixels (see panels_px).
-        margin=dict(
-            l=70,
-            r=20,
-            t=60,
-            b=LEGEND_MARGIN_PX,
-        ),
-        height=60 + plot_px + LEGEND_MARGIN_PX,
+        paper_bgcolor=BACKGROUND,
+        plot_bgcolor=BACKGROUND,
+        margin=margin,
+        height=margin["t"] + plot_px + margin["b"],
         font=dict(
             color="#cccccc",
         ),
@@ -598,39 +694,39 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
             zeroline=False,
             tickfont=dict(size=12),
         ),
-        yaxis=dict(
-            title="Power (W)",
-            showgrid=True,
-            gridcolor="rgba(255,255,255,0.08)",
-            zeroline=False,
-        ),
-        yaxis2=dict(
-            title="Price (€/kWh)",
-            showgrid=True,
-            gridcolor="rgba(255,255,255,0.08)",
-            zeroline=False,
-        ),
-        yaxis3=dict(
-            title="Temp (°C)",
-            showgrid=True,
-            gridcolor="rgba(255,255,255,0.08)",
-            zeroline=False,
-        ),
-        yaxis4=dict(
-            title="Temp (°C)",
-            showgrid=True,
-            gridcolor="rgba(255,255,255,0.08)",
-            zeroline=False,
-        ),
-        legend=dict(
-            orientation="h",
-            # A fixed distance under the panels, not a share of their height.
-            y=-LEGEND_OFFSET_PX / plot_px,
-            x=0.5,
-            xanchor="center",
-            font=dict(size=12),
-        ),
         hovermode="x unified",
+    )
+
+    fig.update_yaxes(
+        gridcolor="rgba(255,255,255,0.08)", zeroline=False, automargin=False
+    )
+
+    # On the line above each panel: its title at the left, in line with the
+    # dashboard's, its legend at the right.
+    fig.update_annotations(
+        x=0,
+        xanchor="left",
+        # Less the pixel plotly sets its text in by.
+        xshift=14 - 1 - margin["l"],
+        borderpad=0,
+        yshift=7,
+        font=dict(size=14),
+    )
+    fig.update_layout(
+        {
+            panel_legend(row): dict(
+                orientation="h",
+                # Not past 1: there plotly leaves it half the width, and it wraps.
+                x=1,
+                xanchor="right",
+                y=fig.get_subplot(row, 1).yaxis.domain[1],
+                yanchor="bottom",
+                font=dict(size=12),
+                itemwidth=30,
+                bgcolor="rgba(0,0,0,0)",
+            )
+            for row in range(1, len(panels_px) + 1)
+        }
     )
 
     # Points mark the start of their step, so tomorrow's last one is at 23:45:
@@ -638,7 +734,10 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
     # double-click autosize lands on exactly the same view.
     fig.update_xaxes(
         range=[window_start, window_end - timedelta(hours=MPCConfig().step_hours)],
-        hoverformat="%b %-d, %Y, %H:%M",
+        # Without the year: on a phone it ran the first date into the chart's edge.
+        tickformat="%H:%M\n%b %-d",
+        # The tooltip's own title: a line with its own hoverinfo gives it no time.
+        unifiedhovertitle=dict(text="%{x|%b %-d, %Y, %H:%M}"),
     )
 
     fig.add_vline(
@@ -650,6 +749,6 @@ def dashboard_chart(state: State, states: HeatPumpStates | None = None) -> str:
 
     return fig.to_html(
         full_html=False,
-        # Relative, like static/style.css, so it also resolves behind HA ingress.
-        include_plotlyjs="plotly/plotly.min.js",
+        # The page loads it, before static/dashboard.js.
+        include_plotlyjs=False,
     )

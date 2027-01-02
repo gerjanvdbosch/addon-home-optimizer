@@ -111,3 +111,11 @@ name = "Features stay off infrastructure"
 type = "forbidden"
 source_modules = ["features"]
 forbidden_modules = ["infrastructure"]
+
+# The charts draw the state, with at most the domain's own logic: what takes a
+# model is computed into it, so the dashboard shows what the plan used.
+[[tool.importlinter.contracts]]
+name = "Charts only draw the state"
+type = "forbidden"
+source_modules = ["web.charts"]
+forbidden_modules = ["app", "features", "infrastructure"]

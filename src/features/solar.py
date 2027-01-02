@@ -9,6 +9,7 @@ from scipy import stats
 
 from domain.config import Config
 from domain.dataset import DatasetDefinition
+from domain.time import on_steps
 from features.dataset import DatasetBuilder
 from features.identifier import SystemIdentifier
 
@@ -488,7 +489,10 @@ def predict_solar(
 
     p50 = p50.sort_index()
 
-    return _on_predict_grid(p50 * _bias(model, p50.index, latitude, longitude))
+    return on_steps(
+        p50 * _bias(model, p50.index, latitude, longitude),
+        pd.Timedelta(minutes=PREDICT_STEP_MINUTES),
+    )
 
 
 def predict_solar_band(
@@ -513,10 +517,11 @@ def predict_solar_band(
         forecast = forecast.sort_index()
         lead_time_hours = (forecast.index - now).total_seconds().to_numpy() / 3600.0
 
-        return _on_predict_grid(
+        return on_steps(
             forecast
             * _bias(model, forecast.index, latitude, longitude)
-            * _quantile_scale_arrays(model.quantile_scale, lead_time_hours)[column]
+            * _quantile_scale_arrays(model.quantile_scale, lead_time_hours)[column],
+            pd.Timedelta(minutes=PREDICT_STEP_MINUTES),
         )
 
     return scaled(p10, 0), scaled(p90, 1)
@@ -595,29 +600,6 @@ def nowcast_weight(measured: pd.Series, p10_w: float, p90_w: float) -> float:
         return 1.0
 
     return var_forecast / (var_forecast + var_measured)
-
-
-def _on_predict_grid(series: pd.Series) -> pd.Series:
-    step = pd.Timedelta(minutes=PREDICT_STEP_MINUTES)
-    grid = (
-        series.clip(lower=0.0)
-        .resample(f"{PREDICT_STEP_MINUTES}min")
-        .interpolate(method="time")
-    )
-
-    # Solcast times are period starts (see the README's template sensor), so the
-    # last native value covers its whole period and is held over that period's
-    # remaining grid steps - otherwise 30-minute data ending at 23:30 would
-    # leave the day's final 23:45 step without a prediction.
-    if len(series) > 1:
-        native_step = series.index.to_series().diff().median()
-        tail = pd.date_range(
-            grid.index[-1] + step, series.index[-1] + native_step - step, freq=step
-        )
-        if len(tail):
-            grid = pd.concat([grid, pd.Series(grid.iloc[-1], index=tail)])
-
-    return grid.clip(lower=0.0)
 
 
 class SolarBiasIdentifier(SystemIdentifier[_ElevationBiasModel]):

@@ -1541,6 +1541,45 @@ def test_a_plan_that_misses_the_band_is_never_handed_on(monkeypatch):
     assert cost < missed.objective_value
 
 
+def test_a_run_under_way_goes_on_where_the_previous_plan_ends_too_soon():
+    """At midnight the horizon grows by a day the previous plan has nothing
+    for: it misses that day's band, and a plan made from no runs at all stops
+    the run under way (2 Jan 2027). With no time left for any move, its run is
+    kept and the day after met by one of its own."""
+
+    num_steps = 64
+    off = (0,) * num_steps
+    previous = (1,) * 8 + (0,) * (num_steps - 8)
+    data = _cold_day(
+        steps=num_steps,
+        outdoor_temperature_forecast=(14.0,) * num_steps,
+        zone_state=_zone_state(20.1, 20.6),
+        zone_target_temperature=(19.0,) * 50 + (20.0,) * (num_steps - 50),
+        space_on_current=True,
+        space_elapsed_hours=2.0,
+        compressor_elapsed_hours=2.0,
+        previous_space_on=previous,
+        previous_tank_on=off,
+    )
+    optimizer = MPCOptimizer(
+        THERMAL_MODEL,
+        MPCConfig(),
+        cop_model=COP_MODEL,
+        building_model=TWO_NODE,
+        floor_circuit_model=HEATING,
+        space_cop_model=COP_MODEL,
+    )
+    tank = optimizer._tank_setting(data)
+
+    assert optimizer._held_result(data, tank, (previous, off, off)).zone_below_band_k
+
+    plan, _, _ = optimizer._search(data, tank, time.monotonic(), (off, off, off))
+
+    assert plan[0][:9] == previous[:9]
+    assert any(plan[0][9:])
+    assert optimizer._held_result(data, tank, plan).zone_below_band_k < 1e-3
+
+
 @pytest.mark.parametrize("sun", [False, True])
 def test_the_heat_left_at_the_end_counts_for_the_night_after(sun):
     """The heat a plan leaves at its end is worth what the house, left alone,

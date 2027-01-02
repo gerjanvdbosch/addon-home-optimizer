@@ -5,9 +5,11 @@ body {
     font-family: Roboto, "Noto Sans", "Segoe UI", Arial, sans-serif;
 }
 
+/* Near the screen's edges, as Home Assistant's cards. */
 @media (max-width: 600px) {
     body {
-        padding: 6px;
+        margin: 0;
+        padding: 14px 8px;
     }
 }
 
@@ -33,6 +35,13 @@ h1 {
 .js-plotly-plot .wdrag,
 .js-plotly-plot .edrag {
     pointer-events: none !important;
+}
+
+@media (max-width: 950px) {
+    /* Across the panels a finger slides the days, up and down the page. */
+    .js-plotly-plot .nsewdrag {
+        touch-action: pan-y !important;
+    }
 }
 
 .header {

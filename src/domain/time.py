@@ -45,3 +45,22 @@ def quarter_of_day(index: pd.DatetimeIndex) -> np.ndarray:
     """The quarter hour of the day on the index's own clock, 00:00 = 0."""
 
     return np.asarray(index.hour * QUARTERS_PER_HOUR + index.minute // 15)
+
+
+def on_steps(series: pd.Series, step: timedelta) -> pd.Series:
+    """A forecast of means, by the start of the period each holds over, on
+    shorter steps: straight between them, never below zero, and the last one held
+    over the rest of its period - otherwise 30-minute data ending at 23:30 would
+    leave the day's final 23:45 step without a value."""
+
+    grid = series.clip(lower=0.0).resample(step).interpolate(method="time")
+
+    if len(series) > 1:
+        period = series.index.to_series().diff().median()
+        tail = pd.date_range(
+            grid.index[-1] + step, series.index[-1] + period - step, freq=step
+        )
+        if len(tail):
+            grid = pd.concat([grid, pd.Series(grid.iloc[-1], index=tail)])
+
+    return grid.clip(lower=0.0)

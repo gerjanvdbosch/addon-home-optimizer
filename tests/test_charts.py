@@ -6,12 +6,15 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from domain.state import SeriesPoint, State
-from domain.time import to_local_time
+from domain.time import local_day_start, to_local_time
 from web.charts import (
+    BACKGROUND,
+    above,
     broken_between_runs,
     dashboard_chart,
     ended,
     handed_over,
+    in_quarters,
     joined,
     on_clock,
     read_at,
@@ -47,6 +50,12 @@ def test_the_running_quarters_power_gives_way_to_the_plan():
     planned = _points([1870.0, 2214.0], first=1)
 
     assert [p.value for p in joined(measured, planned)] == [563.0, 1870.0, 2214.0]
+
+
+def test_solcasts_half_hours_are_drawn_as_quarters():
+    half_hours = [_points([100.0])[0], _points([200.0], first=2)[0]]
+
+    assert in_quarters(half_hours) == _points([100.0, 150.0, 200.0, 200.0])
 
 
 def test_a_planned_supply_stops_between_runs():
@@ -169,26 +178,35 @@ def test_the_dashboard_renders_the_boiler():
     state.measurements.heat_pump.boiler.top_temperature = _points([45.0, 46.0])
     state.measurements.heat_pump.boiler.temperature = _points([41.0, 46.0])
 
-    assert "Boiler bottom" in dashboard_chart(state)
+    assert "Bottom" in dashboard_chart(state)
 
 
 def test_the_dashboard_draws_the_prices():
-    """Faded from where they are forecast, joined to the last published."""
+    """A fixed tariff as one line, also where its mean rounds to below it."""
 
     now = datetime.now(UTC)
     times = [now, now + timedelta(minutes=15)]
     state = State()
-    state.prices.import_ = [SeriesPoint(time=t, value=0.31) for t in times]
+    state.prices.import_ = [SeriesPoint(time=t, value=0.314) for t in times]
     state.prices.export = [SeriesPoint(time=t, value=-0.02) for t in times]
-    state.prices.forecast_from = times[1]
 
     html = dashboard_chart(state)
 
-    for name in ("Import price", "Export price"):
+    for name in ("Import", "Export"):
         assert html.count(f'"name":"{name}"') == 1
-        assert html.count(f'"name":"{name} (forecast)"') == 1
-    # Now, the last published, on both lines; the forecast on its own only.
-    assert html.count("0.31") == 3
+
+
+def test_the_dear_stretches_end_at_the_step_out_of_them():
+    """One cheap quarter hour between two dear ones stays a gap."""
+
+    dear = above(_points([0.1, 0.3, 0.1, 0.3, 0.3]), 0.2)
+
+    assert [None if math.isnan(p.value) else p.value for p in dear] == [
+        *(0.1, None),
+        *(0.3, 0.1, None),
+        *(0.3, 0.3),
+    ]
+    assert dear[4].time < dear[5].time
 
 
 def test_a_quarters_last_reading_is_drawn_when_it_was_read():
@@ -244,3 +262,40 @@ def test_the_dashboard_shades_what_the_heat_pump_serves():
     for name in ("DHW", "Heating", "Defrost"):
         assert html.count(f'"name":"{name}"') == 1
     assert '"name":"Cooling"' not in html
+
+
+@pytest.mark.parametrize("prices_known", [True, False])
+@pytest.mark.parametrize("first_hour", [21, 30])
+def test_what_is_uncertain_is_dashed(first_hour, prices_known):
+    """Heating and the hot water straight after it are one cycle: today's leaves
+    tomorrow dashed, tomorrow's nothing in the window. The prices only where they
+    are forecast. The gaps give no value of their own pointed at."""
+
+    midnight = local_day_start(datetime.now(UTC))
+    tomorrow = local_day_start(midnight, days=1)
+    times = [midnight + timedelta(hours=first_hour, minutes=15 * i) for i in range(5)]
+    state = State(updated=midnight)
+    state.prices.import_ = [
+        SeriesPoint(time=t, value=0.3) for t in sorted([*times, tomorrow])
+    ]
+    state.prices.forecast_from = None if prices_known else tomorrow
+    state.predictions.baseload = [
+        SeriesPoint(time=t, value=200.0) for t in (midnight, tomorrow)
+    ]
+    state.schedule.building.on = [
+        SeriesPoint(time=t, value=int(i < 2)) for i, t in enumerate(times)
+    ]
+    state.schedule.heat_pump.boiler.on = [
+        SeriesPoint(time=t, value=int(2 <= i < 4)) for i, t in enumerate(times)
+    ]
+
+    html = dashboard_chart(state)
+    traces, _ = json.JSONDecoder().raw_decode(html[html.index('[{"') :])
+    gaps = {t["name"]: t for t in traces if t["line"].get("color") == BACKGROUND}
+
+    assert set(gaps) == {
+        *(["Baseload"] if first_hour < 24 else []),
+        *([] if prices_known else ["Import"]),
+    }
+    assert all(t["hoverinfo"] == "skip" for t in gaps.values())
+    assert all(datetime.fromisoformat(t["x"][0]) == tomorrow for t in gaps.values())

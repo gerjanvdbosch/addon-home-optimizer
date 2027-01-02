@@ -1645,7 +1645,7 @@ class MPCOptimizer:
 
             return plan
 
-        def just_in_time() -> tuple:
+        def just_in_time(zone: Sequence[int] = ()) -> tuple:
             """The plan a thermostat that sees ahead makes: the zone off but
             where the band is missed, each miss in turn met by a run that ends
             there, as short as meets the band up to it - the tank planned
@@ -1657,7 +1657,8 @@ class MPCOptimizer:
             band missed (real data, 2 Dec 2026: the host's plan heated on to
             22:15 and missed 17:00's band, 68.7 EUR, against 1.30 solved
             through; this plan 1.80 before the moves). A miss more heat cannot
-            meet is left, and the next looked for past it."""
+            meet is left, and the next looked for past it. Around the runs of
+            `zone`, kept, where given."""
 
             def ending(zone: list[int], v: int, steps: int) -> list[int]:
                 return zone[: v - steps] + [1] * steps + zone[v:]
@@ -1670,7 +1671,7 @@ class MPCOptimizer:
                     missed[: v + 1]
                 ) <= ZONE_BOUND_MARGIN_K
 
-            zone = [0] * num_steps
+            zone = list(padded(zone))
             plan, _ = met(zone, 0)
             after = -1
 
@@ -2072,7 +2073,11 @@ class MPCOptimizer:
             (fills, reshaped, traded),
         )
         cheapest = min(
-            [at_hand, just_in_time()]
+            # Also around the previous plan's runs: at midnight the horizon grows
+            # by a day that plan has nothing for, and met anew from no runs at all
+            # the floor run under way stopped there, up to 14 ct dearer than
+            # running on (replay, 2 Jan 2027).
+            [at_hand, just_in_time(), just_in_time(data.previous_space_on)]
             + [
                 repaired(around(zone))
                 for zone in (

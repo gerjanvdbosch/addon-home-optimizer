@@ -10,7 +10,7 @@ from joblib import dump, load
 
 from domain.config import Config
 from domain.dataset import DatasetDefinition
-from infrastructure.storage import replacing
+from domain.files import replacing
 
 logger = logging.getLogger(__name__)
 

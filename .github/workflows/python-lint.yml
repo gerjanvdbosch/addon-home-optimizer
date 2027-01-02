@@ -33,6 +33,9 @@ jobs:
       - name: Ruff (format check)
         run: ruff format --check src tests
 
+      - name: Import Linter (architecture)
+        run: lint-imports
+
       #      - name: Pyright (type check)
       #        run: pyright
 
