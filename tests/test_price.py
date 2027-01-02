@@ -254,6 +254,32 @@ def test_the_level_of_a_dear_spell_lasts_into_the_next_day(history):
     ] == pytest.approx(typical[96:] + 0.10 * model.level_persistence)
 
 
+def test_the_shape_of_a_day_returns_in_the_next(history):
+    """An evening peak off its usual height for days on end, half of it left
+    each next day: the forecast takes that half over, at its own hours."""
+
+    rng = np.random.default_rng(3)
+    height = np.zeros(DAYS)
+
+    for d in range(1, DAYS):
+        height[d] = 0.5 * height[d - 1] + rng.normal(0.0, 0.1)
+
+    # A swing over the day with no mean of its own, so no level.
+    swing = np.sin(2.0 * np.pi * np.arange(96) / 96)
+    model = PriceIdentifier().calibrate(
+        history.assign(price=history["price"] + np.outer(height, swing).ravel())
+    )
+    times = [START + timedelta(days=DAYS, minutes=15 * i) for i in range(192)]
+    unknown = np.full(192, np.nan)
+    typical = predict_price(model, times, unknown, unknown)
+    published = np.append(typical[:96] + 0.10 * swing, np.full(96, np.nan))
+
+    assert model.shape_persistence == pytest.approx(0.5, abs=0.25)
+    assert predict_price(model, times, unknown, unknown, published)[
+        96:
+    ] == pytest.approx(typical[96:] + 0.10 * swing * model.shape_persistence)
+
+
 def test_without_a_forecast_the_published_mean_stands_in(tmp_path):
     times = [START + timedelta(minutes=15 * i) for i in range(8)]
 

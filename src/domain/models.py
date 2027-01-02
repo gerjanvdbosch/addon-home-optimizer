@@ -254,6 +254,9 @@ class PriceModel:
     # demand hold a day's level up or down lasts longer than a day. 0 for a
     # model fitted before it.
     level_persistence: float = 0.0
+    # The same for how each quarter hour lay off its day's mean: a dear evening
+    # peak or a deep noon trough partly returns. 0 for a model fitted before it.
+    shape_persistence: float = 0.0
 
 
 @dataclass

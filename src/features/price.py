@@ -8,7 +8,7 @@ order. A quarter hour's price is taken as the median of the same quarter hour
 over the last weeks, moved by how much more sun and wind its forecast has than
 is typical for it:
 
-    price = P_med + a (S - S_med) + b (W - W_med) + c r
+    price = P_med + a (S - S_med) + b (W - W_med) + c r + d q
 
 with S Solcast's p50 for the own panels (kW) and W the wind's capacity factor
 (-) from Open-Meteo's wind at 10 m, both standing in for the country's.
@@ -20,7 +20,10 @@ And r the mean the last published day lay off the rest of this formula, of
 which the share c lasts into the next: gas, outages and demand move the level
 of whole days for days on end, which weeks of medians follow late (real data,
 61 days to 29 Dec 2026, each forecast at 09:00 the day before: MAE 0.048
-against 0.061 EUR/kWh without it, 0.075 for the medians alone).
+against 0.061 EUR/kWh without it, 0.075 for the medians alone). And q what the
+same quarter hour lay off beyond r that day, of which the share d returns: the
+peaks and troughs drift from the medians too (hourly market prices, forecast
+two days ahead: MAE 3.4% lower over 2026, 3.5% over 2025).
 Medians rather than a single day: copying yesterday carries a Friday into a
 Saturday, and one day's price spike into the next.
 """
@@ -239,8 +242,8 @@ def predict_price(
     Open-Meteo's wind at 10 m (km/h) there. Where either is unknown (NaN) it
     counts as typical: the price is then the quarter hour's median. The
     `published` prices at `times`, NaN where there are none yet, set its
-    level: they should cover the last published day whole, as the level is
-    fitted on days."""
+    level and its shape over the day: they should cover the last published day
+    whole, as both are fitted on days."""
 
     kind, slot = _slots(pd.DatetimeIndex(times))
     solar = np.nan_to_num(solar_kw - model.solar_profile_kw[kind, slot])
@@ -257,18 +260,32 @@ def predict_price(
     if published is None or np.isnan(published).all():
         return price
 
-    return price + model.level_persistence * np.nanmean(published - price)
+    residual = published - price
+    level = np.nanmean(residual)
+    # A quarter hour not published has no shape to return.
+    shape = pd.Series(residual - level).groupby(slot).transform("mean").fillna(0.0)
+
+    return (
+        price
+        + model.level_persistence * level
+        + model.shape_persistence * shape.to_numpy()
+    )
 
 
-def _day_levels(residual: pd.Series) -> tuple[pd.Series, pd.Series]:
-    """Per local day the mean of `residual`, the price beyond the medians and
-    the weather, and that of the day before it (EUR/kWh)."""
+def _levels_and_shapes(residual: pd.Series) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """`residual`, the price beyond the medians and the weather (EUR/kWh), as the
+    mean of its local day and what each time lies off that; and both at the same
+    quarter hour the day before."""
 
-    levels = residual.groupby(
-        residual.index.tz_convert(LOCAL_TIMEZONE).normalize()
-    ).mean()
+    day = residual.index.tz_convert(LOCAL_TIMEZONE).normalize()
+    slot = quarter_of_day(residual.index.tz_convert(LOCAL_TIMEZONE))
+    level = residual.groupby(day).transform("mean")
+    parts = pd.DataFrame({"level": level, "shape": residual - level})
+    # The hour the clock goes back comes twice: one value a quarter hour.
+    by_slot = parts.groupby([day, slot]).first()
+    yesterday = pd.MultiIndex.from_arrays([day - pd.DateOffset(days=1), slot])
 
-    return levels, levels.shift(freq=pd.DateOffset(days=1)).reindex(levels.index)
+    return parts, by_slot.reindex(yesterday).set_axis(residual.index)
 
 
 class PriceIdentifier(SystemIdentifier[PriceModel]):
@@ -405,16 +422,15 @@ class PriceIdentifier(SystemIdentifier[PriceModel]):
             train["price"].to_numpy(),
             bounds=([-np.inf, -np.inf], [0.0, 0.0]),
         )
-        level, before = _day_levels(
+        parts, before = _levels_and_shapes(
             train["price"] - train[["solar_kw", "wind"]].to_numpy() @ fit.x
         )
-        known = before.notna()
-        variance = float((before[known] ** 2).sum())
-        # A level fades: none of it is left at 0, at 1 the next day has it all.
+        variance = (before**2).sum()
+        # Both fade: none of it is left at 0, at 1 the next day has it all.
         persistence = (
-            float(np.clip((level * before)[known].sum() / variance, 0.0, 1.0))
-            if variance > 0.0
-            else 0.0
+            ((parts * before).sum() / variance.where(variance > 0.0))
+            .fillna(0.0)
+            .clip(0.0, 1.0)
         )
         self.model = PriceModel(
             price_profile=profile,
@@ -422,26 +438,28 @@ class PriceIdentifier(SystemIdentifier[PriceModel]):
             wind_profile=_profile(data["wind"]),
             solar_eur_per_kwh_per_kw=float(fit.x[0]),
             wind_eur_per_kwh=float(fit.x[1]),
-            level_persistence=persistence,
+            level_persistence=float(persistence["level"]),
+            shape_persistence=float(persistence["shape"]),
         )
 
         logger.info(
             "Price (%s) calibrated on %d quarter hours: %.4f EUR/kWh per kW of "
             "sun, %.4f EUR/kWh per unit of wind capacity factor, %.2f of a day's "
-            "level lasting into the next",
+            "level and %.2f of its shape lasting into the next",
             self.key,
             len(train),
             self.model.solar_eur_per_kwh_per_kw,
             self.model.wind_eur_per_kwh,
             self.model.level_persistence,
+            self.model.shape_persistence,
         )
 
         return self.model
 
     def validate(self, df: pd.DataFrame) -> dict[str, float]:
         """The quarter hours held out, forecast from the medians known before
-        their day, the weather and the level of the day before, beside the
-        medians alone and the price a day earlier (MAE, EUR/kWh)."""
+        their day, the weather and the level and shape of the day before, beside
+        the medians alone and the price a day earlier (MAE, EUR/kWh)."""
 
         model = self.get_model()
         data = self.prepare(df)
@@ -452,9 +470,11 @@ class PriceIdentifier(SystemIdentifier[PriceModel]):
             + model.solar_eur_per_kwh_per_kw * deviations["solar_kw"].fillna(0.0)
             + model.wind_eur_per_kwh * deviations["wind"].fillna(0.0)
         )
-        _, before = _day_levels(data["price"] - forecast)
-        day = data.index.tz_convert(LOCAL_TIMEZONE).normalize()
-        forecast += model.level_persistence * before.fillna(0.0).reindex(day).to_numpy()
+        _, before = _levels_and_shapes(data["price"] - forecast)
+        forecast += before.fillna(0.0) @ [
+            model.level_persistence,
+            model.shape_persistence,
+        ]
         day_earlier = data["price"].shift(freq=pd.Timedelta(days=1)).reindex(data.index)
         test = (data.index >= self._split(data)) & typical.notna() & day_earlier.notna()
 
